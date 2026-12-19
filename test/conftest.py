@@ -23,6 +23,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tad_mctc.io.structure import Structure, pack_structures
+from tad_mctc.tools.testing import fixture_reset_dynamo  # noqa: F401
 
 from tad_libcint import Basis
 

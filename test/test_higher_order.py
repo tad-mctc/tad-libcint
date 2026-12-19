@@ -1,0 +1,1020 @@
+# This file is part of tad-libcint.
+#
+# SPDX-Identifier: Apache-2.0
+# Copyright (C) 2024 Grimme Group
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+Test higher-order position derivatives (k = 1..4), direct C shell-pair
+contractions, memory-safe graph retention, and fallback chunking.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import replace
+from decimal import Decimal, localcontext
+from typing import Any
+
+import pytest
+import torch
+from tad_mctc.io.structure import Structure
+from torch import Tensor
+from torch.func import grad, jacfwd, jacrev, jvp
+
+from tad_libcint import Basis, Shell, int1e, integrals, library
+
+from .data import DIMER, OH, WATER, element_shells
+
+
+def _integral_fn(
+    name: str, basis: Basis, structure: Structure, packed: bool = True
+) -> Any:
+    """Return a pure position-to-integral callable for `structure`."""
+
+    def evaluate(positions: Tensor) -> Tensor:
+        return int1e(
+            name, basis, structure.replace(positions=positions), packed=packed
+        )
+
+    return evaluate
+
+
+def _nonlinear_loss(
+    name: str, basis: Basis, structure: Structure, packed: bool = True
+) -> Any:
+    """Return a nonlinear scalar objective of `int1e(name, ...)`."""
+    evaluate = _integral_fn(name, basis, structure, packed=packed)
+
+    def loss(positions: Tensor) -> Tensor:
+        val = evaluate(positions)
+        return val.pow(2).sum() + 0.1 * val.pow(3).sum()
+
+    return loss
+
+
+@pytest.mark.parametrize(
+    "name, packed",
+    [("ovlp", False), ("j", False), ("jj", True), ("jj", False)],
+)
+def test_third_order_all_modes(name: str, packed: bool, basis: Basis) -> None:
+    """All four reverse/forward k=3 stacks match each other via direct C."""
+    _ = basis.alphas, basis.coeffs
+    loss = _nonlinear_loss(name, basis, OH, packed=packed)
+    pos = OH.positions
+
+    ref = jacrev(jacrev(grad(loss)))(pos)
+    for fn in (
+        jacfwd(jacfwd(grad(loss))),
+        jacfwd(jacrev(grad(loss))),
+        jacrev(jacfwd(grad(loss))),
+    ):
+        torch.testing.assert_close(fn(pos), ref, rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.parametrize(
+    "name, packed",
+    [("ovlp", False), ("j", False), ("jj", True), ("jj", False)],
+)
+def test_fourth_order_directional_and_eager(
+    name: str, packed: bool, basis: Basis
+) -> None:
+    """Order-4 derivatives agree across jvp^4, mixed rev/fwd, eager AD, and FD."""
+    _ = basis.alphas, basis.coeffs
+    loss = _nonlinear_loss(name, basis, WATER, packed=packed)
+    pos = WATER.positions
+
+    gen = torch.Generator().manual_seed(11)
+    v1 = torch.randn(pos.shape, dtype=pos.dtype, generator=gen)
+    v2 = torch.randn(pos.shape, dtype=pos.dtype, generator=gen)
+    v3 = torch.randn(pos.shape, dtype=pos.dtype, generator=gen)
+    v4 = torch.randn(pos.shape, dtype=pos.dtype, generator=gen)
+
+    def d1(p: Tensor) -> Tensor:
+        return jvp(loss, (p,), (v1,))[1]
+
+    def d2(p: Tensor) -> Tensor:
+        return jvp(d1, (p,), (v2,))[1]
+
+    def d3(p: Tensor) -> Tensor:
+        return jvp(d2, (p,), (v3,))[1]
+
+    val_jvp4 = jvp(d3, (pos,), (v4,))[1]
+
+    g1 = grad(loss)
+
+    def jg1(p: Tensor) -> Tensor:
+        return jvp(g1, (p,), (v1,))[1]
+
+    def jjg1(p: Tensor) -> Tensor:
+        return jvp(jg1, (p,), (v2,))[1]
+
+    val_jjjg = (jvp(jjg1, (pos,), (v3,))[1] * v4).sum()
+    val_rev_d3 = (grad(d3)(pos) * v4).sum()
+
+    p_ag = pos.clone().requires_grad_(True)
+    ag1 = torch.autograd.grad(loss(p_ag), p_ag, create_graph=True)[0]
+    ag2 = torch.autograd.grad((ag1 * v1).sum(), p_ag, create_graph=True)[0]
+    ag3 = torch.autograd.grad((ag2 * v2).sum(), p_ag, create_graph=True)[0]
+    ag4 = torch.autograd.grad((ag3 * v3).sum(), p_ag)[0]
+    val_ag4 = (ag4 * v4).sum()
+
+    eps = 1e-4
+    val_fd4 = (d3(pos + eps * v4) - d3(pos - eps * v4)) / (2.0 * eps)
+
+    torch.testing.assert_close(val_jjjg, val_jvp4, rtol=1e-9, atol=1e-10)
+    torch.testing.assert_close(val_rev_d3, val_jvp4, rtol=1e-9, atol=1e-10)
+    torch.testing.assert_close(val_ag4, val_jvp4, rtol=1e-9, atol=1e-10)
+    torch.testing.assert_close(val_jvp4, val_fd4, rtol=1e-4, atol=1e-4)
+
+
+def test_fourth_order_full_tensor_oh() -> None:
+    """Full order-4 tensor matches across jacfwd^3(grad) and jacrev(jacfwd^2(grad))."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    loss = _nonlinear_loss("ovlp", basis, OH, packed=False)
+    pos = OH.positions
+
+    t_fff = jacfwd(jacfwd(jacfwd(grad(loss))))(pos)
+    t_rff = jacrev(jacfwd(jacfwd(grad(loss))))(pos)
+    torch.testing.assert_close(t_fff, t_rff, rtol=1e-9, atol=1e-10)
+
+
+@pytest.mark.parametrize(
+    "name, packed", [("ovlp", False), ("j", False), ("jj", True)]
+)
+def test_ip4_direct_symbol(name: str, packed: bool, basis: Basis) -> None:
+    """Direct int1e('ipipipip<op>') matches central FD of int1e('ipipip<op>')."""
+    pos = OH.positions
+    got = int1e(f"ipipipip{name}", basis, OH, packed=packed)
+    assert got.shape[:4] == (3, 3, 3, 3)
+
+    eps = 1e-4
+    p_plus = pos.clone()
+    p_plus[0, 0] += eps
+    p_minus = pos.clone()
+    p_minus[0, 0] -= eps
+    fd_x = -(
+        int1e(
+            f"ipipip{name}", basis, OH.replace(positions=p_plus), packed=packed
+        )
+        - int1e(
+            f"ipipip{name}", basis, OH.replace(positions=p_minus), packed=packed
+        )
+    ) / (2.0 * eps)
+
+    ao_to_atom = basis.layout(OH.numbers).ao_to_atom
+    a0, a1 = ao_to_atom == 0, ao_to_atom == 1
+    torch.testing.assert_close(
+        got[0, ..., a0, :][..., a1],
+        fd_x[..., a0, :][..., a1],
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+
+def test_fifth_order_raises_not_implemented() -> None:
+    """Order-5 position derivatives raise NotImplementedError cleanly."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    loss = _nonlinear_loss("ovlp", basis, OH, packed=False)
+    pos = OH.positions.clone().requires_grad_(True)
+    v = torch.ones_like(pos)
+
+    g = torch.autograd.grad(loss(pos), pos, create_graph=True)[0]
+    for _ in range(3):
+        g = torch.autograd.grad((g * v).sum(), pos, create_graph=True)[0]
+
+    with pytest.raises(NotImplementedError, match="above order 4"):
+        torch.autograd.grad((g * v).sum(), pos)
+
+
+def test_no_derivative_integral_saved_for_backward() -> None:
+    """Direct C path never saves (3^k, cop, nao, nao) tensors across k=1..4."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    layout = basis.layout(WATER.numbers)
+    max_allowed = 6 * layout.nao * layout.nao  # at most the primal jj matrix
+
+    saved_numels: list[int] = []
+
+    def pack(tensor: Tensor) -> Tensor:
+        saved_numels.append(tensor.numel())
+        return tensor
+
+    def unpack(tensor: Tensor) -> Tensor:
+        return tensor
+
+    pos = WATER.positions.clone().requires_grad_(True)
+    v = torch.ones_like(pos)
+    loss = _nonlinear_loss("jj", basis, WATER, packed=True)
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        g = torch.autograd.grad(loss(pos), pos, create_graph=True)[0]
+        for _ in range(3):
+            g = torch.autograd.grad((g * v).sum(), pos, create_graph=True)[0]
+
+    assert max(saved_numels) <= max_allowed
+
+
+def test_direct_path_screening_chunking_and_float32(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Screening, batch chunking, and float32 work on the direct C path."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    loss = _nonlinear_loss("jj", basis, DIMER, packed=True)
+    pos = DIMER.positions
+
+    ref_h = jacrev(grad(loss))(pos)
+    monkeypatch.setattr(integrals, "_SCREENING_MIN_PAIRS", 0)
+    monkeypatch.setattr(integrals, "_POS_CHUNK_OUT", 1)
+    monkeypatch.setattr(integrals, "_POS_CHUNK_MAP", 1)
+    got_h = jacrev(grad(loss))(pos)
+    torch.testing.assert_close(got_h, ref_h, rtol=1e-12, atol=1e-12)
+
+    basis32 = basis.to(dtype=torch.float32)
+    _ = basis32.alphas, basis32.coeffs
+    water32 = WATER.to(dtype=torch.float32)
+    loss32 = _nonlinear_loss("j", basis32, water32, packed=False)
+    h32 = jacrev(grad(loss32))(water32.positions)
+    assert h32.dtype == torch.float32
+    assert torch.isfinite(h32).all()
+
+
+def test_fallback_chunk_budget_and_direct_call_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fallback _working_elements scales with AO matrix size, not just 3*nat."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    func0 = integrals._StructureIntegral(  # pylint: disable=protected-access
+        integrals.IntegralName.parse("r0"), basis
+    )
+    func1 = (
+        integrals._VectorJacobianProduct(  # pylint: disable=protected-access
+            func0, (False, True, False, False)
+        )
+    )
+    tensors = (WATER.numbers, WATER.positions, basis.alphas, basis.coeffs)
+    work = integrals._working_elements(  # pylint: disable=protected-access
+        func1, WATER.numbers, tensors
+    )
+    nao = basis.layout(WATER.numbers).nao
+    assert work >= 3 * 3 * nao * nao
+
+    # Direct C path uses zero library.int2c derivative calls for Hessian of jj.
+    int2c_syms: list[str] = []
+    orig_int2c = library.int2c
+
+    def record(symbol: str, *args: Any, **kwargs: Any) -> Any:
+        int2c_syms.append(symbol)
+        return orig_int2c(symbol, *args, **kwargs)
+
+    monkeypatch.setattr(library, "int2c", record)
+    loss = _nonlinear_loss("jj", basis, WATER, packed=True)
+    jacfwd(grad(loss))(WATER.positions)
+    assert int2c_syms == ["int1e_jj_sph"]
+
+
+def test_reduce_dims_broadcast_backward() -> None:
+    """Backward expands gradients cleanly when a single reduced input has B>1."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    func0 = integrals._StructureIntegral(  # pylint: disable=protected-access
+        integrals.IntegralName.parse("ovlp"), basis
+    )
+    nao = basis.layout(OH.numbers).nao
+    gen = torch.Generator().manual_seed(5)
+
+    # Case 1: only u has size 4 along reduced dim 0 in _PosContract
+    w_1 = torch.randn((1, nao, nao), dtype=OH.positions.dtype, generator=gen)
+    u_4 = torch.randn(
+        (4, len(OH.numbers), 3), dtype=OH.positions.dtype, generator=gen
+    ).requires_grad_(True)
+    meta = integrals._ContractMeta(  # pylint: disable=protected-access
+        func0, order=2, reduce_dims=(True,)
+    )
+    out = integrals._PosContract.apply(  # pylint: disable=protected-access
+        meta,
+        OH.numbers,
+        OH.numbers,
+        OH.positions,
+        basis.alphas,
+        basis.coeffs,
+        w_1,
+        u_4,
+    )
+    (gu,) = torch.autograd.grad(out.sum(), u_4)
+    assert gu.shape == u_4.shape
+    for b in range(1, 4):
+        torch.testing.assert_close(gu[b], gu[0])
+
+    # Case 2: only W has size 4 along reduced dim 0 in _PosContract
+    w_4 = torch.randn(
+        (4, nao, nao), dtype=OH.positions.dtype, generator=gen
+    ).requires_grad_(True)
+    u_1 = torch.randn(
+        (1, len(OH.numbers), 3), dtype=OH.positions.dtype, generator=gen
+    )
+    out_w = integrals._PosContract.apply(  # pylint: disable=protected-access
+        meta,
+        OH.numbers,
+        OH.numbers,
+        OH.positions,
+        basis.alphas,
+        basis.coeffs,
+        w_4,
+        u_1,
+    )
+    (gw,) = torch.autograd.grad(out_w.sum(), w_4)
+    assert gw.shape == w_4.shape
+    for b in range(1, 4):
+        torch.testing.assert_close(gw[b], gw[0])
+
+
+def test_mixed_jacfwd_over_grad_pos_params() -> None:
+    """Mixed jacfwd(grad_pos, argnums=coeffs/alphas) routes cleanly to fallback."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    pos = OH.positions
+    alphas = basis.alphas.detach().clone()
+    coeffs = basis.coeffs.detach().clone()
+
+    def energy_c(p: Tensor, c: Tensor) -> Tensor:
+        val = int1e("ovlp", basis, OH.replace(positions=p), coeffs=c)
+        return val.pow(2).sum()
+
+    def energy_a(p: Tensor, a: Tensor) -> Tensor:
+        val = int1e("ovlp", basis, OH.replace(positions=p), alphas=a)
+        return val.pow(2).sum()
+
+    # Mixed d^2 / (dpos dcoeffs): jacfwd(grad_pos, argnums=1) == jacrev(grad_c, argnums=0).mT
+    d_fwd_c = jacfwd(grad(energy_c, argnums=0), argnums=1)(pos, coeffs)
+    d_rev_c = jacrev(grad(energy_c, argnums=0), argnums=1)(pos, coeffs)
+    torch.testing.assert_close(d_fwd_c, d_rev_c, rtol=1e-11, atol=1e-12)
+
+    # Mixed d^2 / (dpos dalphas)
+    d_fwd_a = jacfwd(grad(energy_a, argnums=0), argnums=1)(pos, alphas)
+    d_rev_a = jacrev(grad(energy_a, argnums=0), argnums=1)(pos, alphas)
+    torch.testing.assert_close(d_fwd_a, d_rev_a, rtol=1e-11, atol=1e-12)
+
+    # Mixed jacfwd(jacfwd(energy_c, argnums=0), argnums=1)
+    d_ff_c = jacfwd(jacfwd(energy_c, argnums=0), argnums=1)(pos, coeffs)
+    torch.testing.assert_close(d_ff_c, d_rev_c, rtol=1e-11, atol=1e-12)
+
+    # Mixed jacfwd over vjp pullback (leaves dead grad-tracking wrapper on saved
+    # alphas/coeffs when pullback executes under outer jacfwd)
+    def grad_via_vjp_c(c: Tensor) -> Tensor:
+        _, pb = torch.func.vjp(lambda p: energy_c(p, c), pos)
+        return pb(torch.ones((), dtype=pos.dtype))[0]
+
+    def grad_via_vjp_a(a: Tensor) -> Tensor:
+        _, pb = torch.func.vjp(lambda p: energy_a(p, a), pos)
+        return pb(torch.ones((), dtype=pos.dtype))[0]
+
+    torch.testing.assert_close(
+        jacfwd(grad_via_vjp_c)(coeffs), d_rev_c, rtol=1e-11, atol=1e-12
+    )
+    torch.testing.assert_close(
+        jacfwd(grad_via_vjp_a)(alphas), d_rev_a, rtol=1e-11, atol=1e-12
+    )
+
+
+def test_eager_param_grad_through_func_pos_grad() -> None:
+    """Eager requires_grad on coeffs survives inside torch.func.grad w.r.t. pos."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    pos = OH.positions
+    coeffs = basis.coeffs.detach().clone().requires_grad_(True)
+
+    def energy(p: Tensor, c: Tensor) -> Tensor:
+        return (
+            int1e("ovlp", basis, OH.replace(positions=p), coeffs=c).pow(2).sum()
+        )
+
+    g_pos = grad(lambda p: energy(p, coeffs))(pos)
+    (dg_dc,) = torch.autograd.grad(g_pos.sum(), coeffs)
+
+    ref = jacrev(grad(energy, argnums=0), argnums=1)(
+        pos, basis.coeffs.detach().clone()
+    ).sum((0, 1))
+    torch.testing.assert_close(dg_dc, ref, rtol=1e-11, atol=1e-12)
+
+
+def test_jacfwd_over_grad_pos_with_const_param_uses_direct(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-differentiated coeffs under outer jacfwd still uses direct C contraction."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    pos = OH.positions
+    coeffs = basis.coeffs.detach().clone()
+
+    def energy(p: Tensor, c: Tensor) -> Tensor:
+        return (
+            int1e("ovlp", basis, OH.replace(positions=p), coeffs=c).pow(2).sum()
+        )
+
+    calls = 0
+    real_pos = library.int2c_pos_contract
+
+    def counted_pos(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return real_pos(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(library, "int2c_pos_contract", counted_pos)
+    h_fwd = jacfwd(grad(energy, argnums=0), argnums=0)(pos, coeffs)
+    assert calls > 0
+    h_rev = jacrev(grad(energy, argnums=0), argnums=0)(pos, coeffs)
+    torch.testing.assert_close(h_fwd, h_rev, rtol=1e-11, atol=1e-12)
+
+
+def test_vmap_nested_jacfwd_direct() -> None:
+    """vmap over nested jacfwd works cleanly with @nested_jvp and custom vmap."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    pos_batch = torch.stack([OH.positions, 1.07 * OH.positions])
+
+    def energy(p: Tensor) -> Tensor:
+        return (
+            int1e("jj", basis, OH.replace(positions=p), packed=True)
+            .pow(2)
+            .sum()
+        )
+
+    h_batched = torch.vmap(jacfwd(jacfwd(energy)))(pos_batch)
+    h_ref = torch.stack([jacrev(grad(energy))(p) for p in pos_batch])
+    torch.testing.assert_close(h_batched, h_ref, rtol=1e-11, atol=1e-12)
+
+
+def test_jacrev_over_jacfwd_linear_zerotensor() -> None:
+    """Linear losses under jacrev(jacfwd) pass ZeroTensor cotangents (torch 2.13+)."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+    nao = basis.layout(OH.numbers).nao
+    gen = torch.Generator().manual_seed(17)
+    ws = torch.randn((nao, nao), dtype=OH.positions.dtype, generator=gen)
+    wd = torch.randn((3, nao, nao), dtype=OH.positions.dtype, generator=gen)
+    wq = torch.randn((6, nao, nao), dtype=OH.positions.dtype, generator=gen)
+
+    def linear_obj(pos: Tensor) -> Tensor:
+        st = OH.replace(positions=pos)
+        return (
+            (ws * int1e("ovlp", basis, st)).sum()
+            + (wd * int1e("j", basis, st)).sum()
+            + (wq * int1e("jj", basis, st, packed=True)).sum()
+        )
+
+    h_rf = jacrev(jacfwd(linear_obj))(OH.positions)
+    h_ref = jacrev(grad(linear_obj))(OH.positions)
+    torch.testing.assert_close(h_rf, h_ref, rtol=1e-11, atol=1e-12)
+
+    # Higher order through ZeroTensor cotangents (order 3)
+    t_rrf = jacrev(jacrev(jacfwd(linear_obj)))(OH.positions)
+    t_frf = jacfwd(jacrev(jacfwd(linear_obj)))(OH.positions)
+    t_ref = jacrev(jacrev(grad(linear_obj)))(OH.positions)
+    torch.testing.assert_close(t_rrf, t_ref, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(t_frf, t_ref, rtol=1e-11, atol=1e-12)
+
+
+def _dec_1d_ovlp_deriv(
+    la: int,
+    lb: int,
+    *,
+    alpha: float,
+    beta: float,
+    center_a: float,
+    center_b: float,
+    order: int,
+    ket_power: int,
+) -> Decimal:
+    """Exact 60-digit 1D Gaussian bra-derivative integral via stdlib decimal."""
+    pi_60 = Decimal(
+        "3.1415926535897932384626433832795028841971693993751058209749445923"
+    )
+    with localcontext() as ctx:
+        ctx.prec = 60
+        a = Decimal(repr(alpha))
+        b = Decimal(repr(beta))
+        r_ab = Decimal(repr(center_b)) - Decimal(repr(center_a))
+        aij = a + b
+        rpi = (b / aij) * r_ab
+        rpj = -(a / aij) * r_ab
+        inv2 = Decimal("0.5") / aij
+        pref = (pi_60 / aij).sqrt() * (-(a * b / aij) * r_ab * r_ab).exp()
+
+        imax = la + order
+        jmax = lb + ket_power
+        g = [[Decimal(0)] * (jmax + 1) for _ in range(imax + 1)]
+        g[0][0] = pref
+        for i in range(imax):
+            g[i + 1][0] = rpi * g[i][0] + (
+                i * inv2 * g[i - 1][0] if i > 0 else Decimal(0)
+            )
+        for j in range(jmax):
+            for i in range(imax + 1):
+                val = rpj * g[i][j]
+                if i > 0:
+                    val += i * inv2 * g[i - 1][j]
+                if j > 0:
+                    val += j * inv2 * g[i][j - 1]
+                g[i][j + 1] = val
+
+        cur = g
+        for m in range(1, order + 1):
+            nxt = [[Decimal(0)] * (jmax + 1) for _ in range(imax - m + 1)]
+            for i in range(imax - m + 1):
+                for j in range(jmax + 1):
+                    v = -2 * a * cur[i + 1][j]
+                    if i > 0:
+                        v += i * cur[i - 1][j]
+                    nxt[i][j] = v
+            cur = nxt
+        return cur[la][lb + ket_power]
+
+
+def test_int1e_cache_size_ff_jj_k4() -> None:
+    """int1e_cache_size avoids nf^2 bloat: ff packed jj k=4 stays < 250 KB."""
+    f_shell = Shell(
+        angmom=3,
+        alphas=torch.tensor([1.5, 0.5, 0.15], dtype=torch.float64),
+        coeffs=torch.tensor([0.3, 0.5, 0.2], dtype=torch.float64),
+    )
+    basis = Basis(shells={6: [f_shell]}, spherical=True)
+    struct = Structure(
+        numbers=torch.tensor([6, 6]),
+        positions=torch.tensor(
+            [[0.0, 0.0, 0.0], [2.0, 0.5, -0.3]], dtype=torch.float64
+        ),
+    )
+    layout = basis.layout(struct.numbers)
+    atm = layout.atm(struct.numbers)
+    bas = layout.bas
+    env = layout.env(
+        struct.numbers, struct.positions, basis.alphas, basis.coeffs
+    )
+    shls = (ctypes.c_int * 2)(0, 1)
+
+    class _EnvBuf(ctypes.Structure):
+        _fields_ = [("raw", ctypes.c_byte * 4096)]
+
+    env_buf = _EnvBuf()
+    ng = (ctypes.c_int * 8)(4, 2, 0, 0, 2, 1, 1, 90)  # packed jj k=4: 15*6=90
+    library.CINT.CINTinit_int1e_ipk_ti_EnvVars(
+        ctypes.byref(env_buf),
+        ng,
+        shls,
+        atm.ctypes.data_as(ctypes.c_void_p),
+        len(atm),
+        bas.ctypes.data_as(ctypes.c_void_p),
+        len(bas),
+        env.ctypes.data_as(ctypes.c_void_p),
+    )
+    cache_fn = library.CINT.int1e_cache_size
+    cache_fn.restype = ctypes.c_size_t
+    packed_doubles = int(cache_fn(ctypes.byref(env_buf)))
+    assert packed_doubles * 8 < 250 * 1024
+
+    # Direct unpacked k=4 ovlp and k=3 jj also stay free of nf^2 bloat.
+    for lib, sym, limit_kb in (
+        (library.CGTO, "int1e_ipipipipovlp_sph", 250),
+        (library.CINT, "int1e_ipipipjj_sph", 512),
+    ):
+        fn = getattr(lib, sym)
+        fn.restype = ctypes.c_size_t
+        csz = int(
+            fn(
+                None,
+                None,
+                shls,
+                atm.ctypes.data_as(ctypes.c_void_p),
+                len(atm),
+                bas.ctypes.data_as(ctypes.c_void_p),
+                len(bas),
+                env.ctypes.data_as(ctypes.c_void_p),
+                None,
+                None,
+            )
+        )
+        assert csz * 8 < limit_kb * 1024
+
+
+def _make_linear_obj(
+    op_name: str, weight: Tensor, basis_obj: Basis, struct_obj: Structure
+) -> Any:
+    """Return a linear scalar contraction of `int1e(op_name, ...)`."""
+
+    def obj(p: Tensor) -> Tensor:
+        return (
+            int1e(
+                op_name,
+                basis_obj,
+                struct_obj.replace(positions=p),
+                packed=False,
+            )
+            * weight
+        ).sum()
+
+    return obj
+
+
+@pytest.mark.parametrize("ratio, tol", [(65414.0, 1e-11), (1e6, 1e-10)])
+def test_extreme_exponent_ratio_ipk_accuracy(ratio: float, tol: float) -> None:
+    """Direct libcint ip1..ip4 and contract_int2c avoid extreme-ratio cancellation."""
+    pi_60 = Decimal(
+        "3.1415926535897932384626433832795028841971693993751058209749445923"
+    )
+    origin = [100.0, -250.0, 42.5]
+    a_vec = list(origin)
+    b_vec = [origin[0] + 0.7, origin[1] - 0.5, origin[2] + 0.3]
+
+    for flip in (False, True):
+        ai = ratio * 0.1 if not flip else 0.1
+        aj = 0.1 if not flip else ratio * 0.1
+        for l_a, l_b in ((0, 0), (1, 1)):
+            sh_i = Shell(
+                angmom=l_a,
+                alphas=torch.tensor([ai], dtype=torch.float64),
+                coeffs=torch.tensor([1.0], dtype=torch.float64),
+            )
+            sh_j = Shell(
+                angmom=l_b,
+                alphas=torch.tensor([aj], dtype=torch.float64),
+                coeffs=torch.tensor([1.0], dtype=torch.float64),
+            )
+            basis_cart = Basis(shells={6: [sh_i], 8: [sh_j]}, spherical=False)
+            basis_sph = Basis(shells={6: [sh_i], 8: [sh_j]}, spherical=True)
+            struct = Structure(
+                numbers=torch.tensor([6, 8]),
+                positions=torch.tensor([a_vec, b_vec], dtype=torch.float64),
+            )
+            layout = basis_cart.layout(struct.numbers)
+            env = layout.env(
+                struct.numbers,
+                struct.positions,
+                basis_cart.alphas,
+                basis_cart.coeffs,
+            )
+            bas = layout.bas
+            c_i = float(env[int(bas[0, 6])])
+            c_j = float(env[int(bas[1, 6])])
+            with localcontext() as ctx:
+                ctx.prec = 60
+                sp_fac = {
+                    0: Decimal(1) / (4 * pi_60).sqrt(),
+                    1: (Decimal(3) / (4 * pi_60)).sqrt(),
+                }
+                scale = (
+                    Decimal(repr(c_i))
+                    * Decimal(repr(c_j))
+                    * sp_fac[l_a]
+                    * sp_fac[l_b]
+                )
+            nfi = (l_a + 1) * (l_a + 2) // 2
+
+            for op, j_inc in (("ovlp", 0), ("j", 1), ("jj", 2)):
+                refs: list[float] = []
+                for k in (1, 2, 3, 4):
+                    with localcontext() as ctx:
+                        ctx.prec = 60
+                        ref_val = float(
+                            scale
+                            * _dec_1d_ovlp_deriv(
+                                l_a,
+                                l_b,
+                                alpha=ai,
+                                beta=aj,
+                                center_a=a_vec[0],
+                                center_b=b_vec[0],
+                                order=k,
+                                ket_power=j_inc,
+                            )
+                            * _dec_1d_ovlp_deriv(
+                                0,
+                                0,
+                                alpha=ai,
+                                beta=aj,
+                                center_a=a_vec[1],
+                                center_b=b_vec[1],
+                                order=0,
+                                ket_power=0,
+                            )
+                            * _dec_1d_ovlp_deriv(
+                                0,
+                                0,
+                                alpha=ai,
+                                beta=aj,
+                                center_a=a_vec[2],
+                                center_b=b_vec[2],
+                                order=0,
+                                ket_power=0,
+                            )
+                        )
+                    refs.append(ref_val)
+
+                    # Direct libcint ip^k (cart)
+                    val_cart = int1e(
+                        "ip" * k + op, basis_cart, struct, packed=False
+                    )
+                    got_cart = float(
+                        val_cart[(0,) * (val_cart.ndim - 2) + (0, nfi)]
+                    )
+                    rel_cart = abs(got_cart - ref_val) / max(
+                        abs(ref_val), 1e-300
+                    )
+                    assert rel_cart <= tol
+
+                    # Spherical p orders (py, pz, px) -> px is index 2 for l=1
+                    px_i = 2 if l_a == 1 else 0
+                    px_j = (3 if l_a == 1 else 1) + (2 if l_b == 1 else 0)
+                    val_sph = int1e(
+                        "ip" * k + op, basis_sph, struct, packed=False
+                    )
+                    got_sph = float(
+                        val_sph[(0,) * (val_sph.ndim - 2) + (px_i, px_j)]
+                    )
+                    rel_sph = abs(got_sph - ref_val) / max(abs(ref_val), 1e-300)
+                    assert rel_sph <= tol
+
+                # Direct contract_int2c (_PosContract AD orders 1..4)
+                val0 = int1e(op, basis_cart, struct, packed=False).detach()
+                w = torch.zeros_like(val0)
+                w[(0,) * (w.ndim - 2) + (0, nfi)] = 1.0
+
+                obj = _make_linear_obj(op, w, basis_cart, struct)
+
+                v_dir = torch.zeros_like(struct.positions)
+                v_dir[0, 0] = 1.0
+                pos = struct.positions.clone().requires_grad_(True)
+                g = torch.autograd.grad(obj(pos), pos, create_graph=True)[0]
+                for idx_k, ref_val in enumerate(refs, start=1):
+                    got_c = float(g[0, 0].detach())
+                    ref_da = ((-1) ** idx_k) * ref_val
+                    rel_c = abs(got_c - ref_da) / max(abs(ref_da), 1e-300)
+                    assert rel_c <= tol
+                    if idx_k < 4:
+                        g = torch.autograd.grad(
+                            (g * v_dir).sum(), pos, create_graph=(idx_k < 3)
+                        )[0]
+
+
+def test_non_ti_operators_unaffected() -> None:
+    """Non-TI operators (nuc, r0, r0r0) and ket-ip commutators stay exact."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    pos = OH.positions
+    shift = torch.tensor([1.7, -0.9, 2.3], dtype=pos.dtype)
+
+    # Origin-centered r0 and r0r0 transform with global shift; j does not.
+    r0_0 = int1e("r0", basis, OH)
+    r0_s = int1e("r0", basis, OH.replace(positions=pos + shift))
+    ovlp = int1e("ovlp", basis, OH)
+    torch.testing.assert_close(
+        r0_s, r0_0 + shift[:, None, None] * ovlp, rtol=1e-13, atol=1e-13
+    )
+
+    nao_oh = ovlp.shape[-1]
+    r0r0_0 = int1e("r0r0", basis, OH, packed=False).reshape(
+        3, 3, nao_oh, nao_oh
+    )
+    r0r0_s = int1e(
+        "r0r0", basis, OH.replace(positions=pos + shift), packed=False
+    ).reshape(3, 3, nao_oh, nao_oh)
+    expected_r0r0_s = (
+        r0r0_0
+        + shift[:, None, None, None] * r0_0[None, :, :, :]
+        + shift[None, :, None, None] * r0_0[:, None, :, :]
+        + (shift[:, None] * shift[None, :])[:, :, None, None] * ovlp
+    )
+    torch.testing.assert_close(r0r0_s, expected_r0r0_s, rtol=1e-13, atol=1e-13)
+
+    # Exact commutator:
+    # <i | (r - R_j) | nabla j> = -<nabla i | (r - R_j) | j> - delta * <i | j>
+    jip = int1e("jip", basis, OH)
+    ipj = int1e("ipj", basis, OH)
+    eye3 = torch.eye(3, dtype=pos.dtype)[:, :, None, None]
+    torch.testing.assert_close(
+        jip, -ipj.transpose(0, 1) - eye3 * ovlp, rtol=1e-13, atol=1e-13
+    )
+
+    # Central FD sanity on ipr0, ipr0r0, and nuclear attraction nuc
+    eps = 1e-5
+    p_plus = pos.clone()
+    p_minus = pos.clone()
+    p_plus[0, 1] += eps
+    p_minus[0, 1] -= eps
+    ao_to_atom = basis.layout(OH.numbers).ao_to_atom
+    a0, a1 = ao_to_atom == 0, ao_to_atom == 1
+
+    for name, ip_name in (("r0", "ipr0"), ("r0r0", "ipr0r0")):
+        fd = -(
+            int1e(name, basis, OH.replace(positions=p_plus), packed=False)
+            - int1e(name, basis, OH.replace(positions=p_minus), packed=False)
+        ) / (2.0 * eps)
+        got_ip = int1e(ip_name, basis, OH, packed=False)[1]
+        torch.testing.assert_close(
+            got_ip[..., a0, :][..., a1],
+            fd[..., a0, :][..., a1],
+            rtol=1e-6,
+            atol=1e-7,
+        )
+
+    nuc = int1e("nuc", basis, OH)
+    nuc_s = int1e("nuc", basis, OH.replace(positions=pos + shift))
+    torch.testing.assert_close(nuc_s, nuc, rtol=1e-13, atol=1e-13)
+
+
+def test_hoisted_factored_contract_omp_vmap_ad_zerotensor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hoisted atom-pair + factored B_red matches across OMP=1/4, vmap, AD, ZeroTensor."""
+    basis = Basis(shells=element_shells(), spherical=True)
+    _ = basis.alphas, basis.coeffs
+
+    # 1. Explicit B_red factorization check on _PosContract and _AoContract:
+    #    batch_shape = (5, 4, 3), keep_axes = [0], red_axes = [1, 2] (B_red = 12)
+    #    u0: (1, 4, 1), u1: (1, 4, 3), u2: (5, 1, 3) -> u2 has G=3 groups in B_red=12
+    func_jj = integrals._StructureIntegral(  # pylint: disable=protected-access
+        replace(integrals.IntegralName.parse("jj"), packed=True), basis
+    )
+    nao = basis.layout(WATER.numbers).nao
+    nat = len(WATER.numbers)
+    gen = torch.Generator().manual_seed(29)
+    w_single = torch.randn(
+        (1, 1, 1, 6, nao, nao), dtype=torch.float64, generator=gen
+    )
+    w_cbo = torch.randn(
+        (1, 4, 3, 6, nao, nao), dtype=torch.float64, generator=gen
+    )
+    u0 = torch.randn((1, 4, 1, nat, 3), dtype=torch.float64, generator=gen)
+    u1 = torch.randn((1, 4, 3, nat, 3), dtype=torch.float64, generator=gen)
+    u2 = torch.randn((5, 1, 3, nat, 3), dtype=torch.float64, generator=gen)
+    meta_pos4 = integrals._ContractMeta(  # pylint: disable=protected-access
+        func_jj, order=4, reduce_dims=(False, True, True)
+    )
+    meta_ao3 = integrals._ContractMeta(  # pylint: disable=protected-access
+        func_jj, order=3, reduce_dims=(False, True, True)
+    )
+    meta_pos1 = integrals._ContractMeta(  # pylint: disable=protected-access
+        func_jj, order=4, reduce_dims=(False,)
+    )
+    meta_ao1 = integrals._ContractMeta(  # pylint: disable=protected-access
+        func_jj, order=3, reduce_dims=(False,)
+    )
+
+    # Reference via explicit unreduced loop over (r1, r2) with B_red = 1
+    def _ref_pos(w_in: Tensor) -> Tensor:
+        acc_out = torch.zeros((5, nat, 3), dtype=torch.float64)
+        for r1 in range(4):
+            for r2 in range(3):
+                w_sl = w_in[
+                    0,
+                    0 if w_in.shape[1] == 1 else r1,
+                    0 if w_in.shape[2] == 1 else r2,
+                ]
+                acc_out = (
+                    acc_out
+                    + integrals._PosContract.apply(  # pylint: disable=protected-access
+                        meta_pos1,
+                        WATER.numbers,
+                        WATER.numbers,
+                        WATER.positions,
+                        basis.alphas,
+                        basis.coeffs,
+                        w_sl.unsqueeze(0),
+                        u0[:, r1, 0],
+                        u1[:, r1, r2],
+                        u2[:, 0, r2],
+                    )
+                )
+        return acc_out
+
+    ref_pos_1w = _ref_pos(w_single)
+    ref_pos_mw = _ref_pos(w_cbo)
+    ref_ao = torch.zeros((5, 6, nao, nao), dtype=torch.float64)
+    for r1 in range(4):
+        for r2 in range(3):
+            ref_ao = (
+                ref_ao
+                + integrals._AoContract.apply(  # pylint: disable=protected-access
+                    meta_ao1,
+                    WATER.numbers,
+                    WATER.numbers,
+                    WATER.positions,
+                    basis.alphas,
+                    basis.coeffs,
+                    u0[:, r1, 0],
+                    u1[:, r1, r2],
+                    u2[:, 0, r2],
+                )
+            )
+
+    orig_threads = torch.get_num_threads()
+    try:
+        for nthreads in (1, 4):
+            torch.set_num_threads(nthreads)
+            got_pos_1w = integrals._PosContract.apply(  # pylint: disable=protected-access
+                meta_pos4,
+                WATER.numbers,
+                WATER.numbers,
+                WATER.positions,
+                basis.alphas,
+                basis.coeffs,
+                w_single,
+                u0,
+                u1,
+                u2,
+            )
+            got_pos_mw = integrals._PosContract.apply(  # pylint: disable=protected-access
+                meta_pos4,
+                WATER.numbers,
+                WATER.numbers,
+                WATER.positions,
+                basis.alphas,
+                basis.coeffs,
+                w_cbo,
+                u0,
+                u1,
+                u2,
+            )
+            got_ao = (
+                integrals._AoContract.apply(  # pylint: disable=protected-access
+                    meta_ao3,
+                    WATER.numbers,
+                    WATER.numbers,
+                    WATER.positions,
+                    basis.alphas,
+                    basis.coeffs,
+                    u0,
+                    u1,
+                    u2,
+                )
+            )
+            torch.testing.assert_close(
+                got_pos_1w, ref_pos_1w, rtol=1e-11, atol=1e-11
+            )
+            torch.testing.assert_close(
+                got_pos_mw, ref_pos_mw, rtol=1e-11, atol=1e-11
+            )
+            torch.testing.assert_close(got_ao, ref_ao, rtol=1e-11, atol=1e-11)
+
+        # 2. OMP=1 vs OMP=4 parity on nonlinear k=3, screened DIMER k=2,
+        #    vmap, and ZeroTensor cotangents
+        nlin_water = _nonlinear_loss("jj", basis, WATER, packed=True)
+        w_lin = torch.randn((6, nao, nao), dtype=torch.float64, generator=gen)
+
+        def lin_water(p: Tensor) -> Tensor:
+            return (
+                int1e("jj", basis, WATER.replace(positions=p), packed=True)
+                * w_lin
+            ).sum()
+
+        torch.set_num_threads(1)
+        t3_ref = jacrev(jacrev(grad(nlin_water)))(WATER.positions)
+        t3_zero_ref = jacrev(jacrev(jacfwd(lin_water)))(WATER.positions)
+        pos_batch = torch.stack([OH.positions, 1.05 * OH.positions])
+        nlin_oh = _nonlinear_loss("ovlp", basis, OH, packed=False)
+        vmap_ref = torch.vmap(jacrev(grad(nlin_oh)))(pos_batch)
+
+        monkeypatch.setattr(integrals, "_SCREENING_MIN_PAIRS", 0)
+        nlin_dimer = _nonlinear_loss("jj", basis, DIMER, packed=True)
+        dimer_ref = jacrev(grad(nlin_dimer))(DIMER.positions)
+
+        torch.set_num_threads(4)
+        torch.testing.assert_close(
+            jacrev(jacrev(grad(nlin_water)))(WATER.positions),
+            t3_ref,
+            rtol=1e-11,
+            atol=1e-11,
+        )
+        torch.testing.assert_close(
+            jacrev(jacrev(jacfwd(lin_water)))(WATER.positions),
+            t3_zero_ref,
+            rtol=1e-11,
+            atol=1e-11,
+        )
+        torch.testing.assert_close(
+            torch.vmap(jacrev(grad(nlin_oh)))(pos_batch),
+            vmap_ref,
+            rtol=1e-11,
+            atol=1e-11,
+        )
+        torch.testing.assert_close(
+            jacrev(grad(nlin_dimer))(DIMER.positions),
+            dimer_ref,
+            rtol=1e-11,
+            atol=1e-11,
+        )
+    finally:
+        torch.set_num_threads(orig_threads)

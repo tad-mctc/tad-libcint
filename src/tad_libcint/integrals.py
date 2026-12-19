@@ -102,10 +102,11 @@ costs time and, through its one-hot cotangents, memory of order ``nao**4``:
 >>> torch.allclose(jacfwd(func)(h2.positions), jacrev(func)(h2.positions))
 True
 
-Forward mode is evaluated through reverse mode (there are no native
-Jacobian-vector products). For the Hessian of a scalar function,
-``jacrev(grad(f))`` is therefore somewhat faster than
-:func:`torch.func.hessian` (``jacfwd(jacrev(f))``), which works as well.
+For positions of molecular translation-invariant integrals (``"ovlp"``,
+``"j"``, ``"jj"``), both forward and reverse derivatives up to fourth order
+are contracted directly over shell pairs in C without materializing full
+``(3**k, ..., nao, nao)`` derivative tensors. Parameter and periodic
+derivatives compose forward and reverse mode through row-blocked integrals.
 
 A periodic structure (with a lattice) gives lattice sums over the images of
 the ket, at the Γ point or at k-points (see :func:`int1e`). They are
@@ -124,13 +125,19 @@ torch.Size([2, 2, 3, 3])
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Iterator
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+from tad_mctc.autograd import (
+    is_active_transform,
+    nested_jvp,
+    unwrap_all,
+    without_transforms,
+)
 from tad_mctc.io.structure import Structure
 from tad_mctc.kpoints import KPoints, to_fractional
 from tad_mctc.neighbor import pairs_within_radii, periodic_pairs_within_radii
@@ -1176,7 +1183,7 @@ class _VectorJacobianProduct:
                         [o for o, _ in pairs],
                         inputs,
                         [v for _, v in pairs],
-                        retain_graph=True,  # chunks of a batch share it
+                        retain_graph=retain,
                         create_graph=nested,
                         allow_unused=True,
                         materialize_grads=True,
@@ -1188,28 +1195,34 @@ class _VectorJacobianProduct:
                 )
 
             if self.vector_dims is None:
+                retain = nested
                 return product(*vectors)
 
-            # One backward pass through the graph for a chunk of vectors. The
-            # chunks bound the memory of the intermediates, which hold one
-            # integral per vector.
+            # One backward pass through the graph for a chunk of vectors. Budget
+            # against both the incoming vectors and the internal derivative
+            # integral blocks (which dominate at order >= 2 when the incoming
+            # cotangent is only of shape (nat, 3)).
             batched = [
                 (v, dim)
                 for v, dim in zip(vectors, self.vector_dims)
                 if dim is not None
             ]
-            elements = sum(
+            vec_elements = sum(
                 math.prod(v.shape[:dim] + v.shape[dim + 1 :])
                 for v, dim in batched
             )
+            work_elements = _working_elements(self.func, numbers, tensors)
+            elements = max(vec_elements, work_elements)
             chunk_size = max(1, _CHUNK_ELEMENTS // max(1, elements))
 
             # torch's chunked vmap fails for an empty batch
             v, dim = batched[0]
+            batch_len = v.shape[dim]
+            retain = nested or (batch_len > chunk_size)
             return torch.vmap(
                 product,
                 in_dims=self.vector_dims,
-                chunk_size=chunk_size if v.shape[dim] > 0 else None,
+                chunk_size=chunk_size if batch_len > 0 else None,
             )(*vectors)
 
     def batched(
@@ -1279,6 +1292,708 @@ class _JacobianVectorProduct:
         return _JacobianVectorProduct(self.func, self.needs, vector_dims)
 
 
+def _working_elements(
+    func: Callable[..., tuple[Tensor, ...]],
+    numbers: Tensor,
+    tensors: tuple[Tensor, ...],
+) -> int:
+    """
+    Estimate the per-vector working elements of a backward pass through `func`.
+
+    At order >= 2 the incoming cotangent is small (e.g. ``(nat, 3)``), while
+    the backward pass still forms derivative integral blocks of size up to
+    ``_BLOCK_ELEMENTS`` per vector (multiplied by any active inner batch).
+    """
+    if isinstance(func, _StructureIntegral):
+        layout = func.basis.layout(numbers)
+        ncomp = math.prod(func.name.comp_shape)
+        if len(tensors) > 4:
+            # periodic: tensors = (charges, pos, alphas, coeffs, lat, per, k, km)
+            ncomp *= max(1, 2 * len(tensors[6]))
+        return min(3 * ncomp * layout.nao * layout.nao, _BLOCK_ELEMENTS)
+    if isinstance(func, _SelectedOutputs):
+        return _working_elements(func.func, numbers, tensors)
+    if isinstance(func, _JacobianVectorProduct):
+        return _working_elements(func.func, numbers, tensors[: len(func.needs)])
+    if isinstance(func, _VectorJacobianProduct):
+        child_tensors = tensors[: len(func.needs)]
+        child_vecs = tensors[len(func.needs) :]
+        inner_batch = 1
+        if func.vector_dims is not None:
+            for vec, dim in zip(child_vecs, func.vector_dims):
+                if dim is not None:
+                    inner_batch = max(inner_batch, vec.shape[dim])
+        child = _working_elements(func.func, numbers, child_tensors)
+        return min(3 * child, _BLOCK_ELEMENTS) * inner_batch
+    return 1
+
+
+_DIRECT_POS_OPS = ("ovlp", "j", "jj")
+_DIRECT_MAX_ORDER = 4
+_POS_CHUNK_OUT = 2**19
+_POS_CHUNK_MAP = 2**20
+
+
+def _tracks_derivatives(tensor: Tensor) -> bool:
+    """
+    Whether `tensor` carries active reverse AD, eager ``requires_grad``,
+    or a live forward-AD tangent at any enclosing transform level.
+    """
+    if not tensor.is_floating_point():
+        return False
+    if tensor.requires_grad or is_active_transform(tensor):
+        return True
+    with without_transforms():
+        return unwrap_all(tensor).requires_grad
+
+
+def _supports_direct_pos_contract(
+    func: Callable[..., tuple[Tensor, ...]],
+    tensors: tuple[Tensor, ...],
+) -> bool:
+    """
+    Whether `func` on `tensors` can use the direct C shell-pair position
+    contraction stack (molecular translation-invariant ``ovlp``, ``j``, ``jj``
+    differentiated w.r.t. positions only).
+    """
+    if not isinstance(func, _StructureIntegral) or len(tensors) != 4:
+        return False
+    name = func.name
+    if name.bra or name.ket or name.op not in _DIRECT_POS_OPS:
+        return False
+    _, _, alphas, coeffs = tensors
+    return not (_tracks_derivatives(alphas) or _tracks_derivatives(coeffs))
+
+
+@dataclass(frozen=True)
+class _ContractMeta:
+    """Static metadata for direct C shell-pair position contractions."""
+
+    func: _StructureIntegral
+    order: int
+    reduce_dims: tuple[bool, ...] = ()
+
+
+def _unreduce_batch(tensor: Tensor, reduce_dims: tuple[bool, ...]) -> Tensor:
+    """Re-insert size-1 axes at every reduced batch dimension."""
+    for dim, reduced in enumerate(reduce_dims):
+        if reduced:
+            tensor = tensor.unsqueeze(dim)
+    return tensor
+
+
+def _merge_batch_shape(
+    shapes: Sequence[tuple[int, ...]], nbatch: int
+) -> tuple[int, ...]:
+    """Broadcast batch shapes of length `nbatch` to their common shape."""
+    if nbatch == 0:
+        return ()
+    merged = [1] * nbatch
+    for shape in shapes:
+        for d, size in enumerate(shape):
+            if size != 1:
+                merged[d] = size
+    return tuple(merged)
+
+
+def _flat_index_map(
+    bx: tuple[int, ...],
+    batch_shape: tuple[int, ...],
+    keep_axes: list[int],
+    red_axes: list[int],
+    bo_start: int,
+    bo_stop: int,
+) -> np.ndarray | None:
+    """
+    Map flat ``(bo, br)`` indices in ``[bo_start, bo_stop) x [0, b_red)`` to
+    flat batch indices of an input with batch shape `bx` (``None`` if unbatched).
+    """
+    if math.prod(bx) == 1:
+        return None
+    perm = keep_axes + red_axes
+    idx = np.arange(math.prod(bx), dtype=np.int32).reshape(bx)
+    if perm:
+        idx = np.transpose(idx, perm)
+    b_out = math.prod(batch_shape[d] for d in keep_axes)
+    b_red = math.prod(batch_shape[d] for d in red_axes)
+    keep_shape = tuple(batch_shape[d] for d in keep_axes)
+    red_shape = tuple(batch_shape[d] for d in red_axes)
+    # Broadcast keep and red axes separately so slicing [bo_start:bo_stop]
+    # avoids materializing the full (b_out, b_red) array when chunked.
+    nkeep = len(keep_axes)
+    idx_keep = np.broadcast_to(idx, (*keep_shape, *idx.shape[nkeep:]))
+    idx_2d = idx_keep.reshape(b_out, *idx.shape[nkeep:])[bo_start:bo_stop]
+    return np.broadcast_to(idx_2d, (bo_stop - bo_start, *red_shape)).reshape(-1)
+
+
+def _check_direct_order(order: int, name: IntegralName) -> None:
+    if order > _DIRECT_MAX_ORDER:
+        raise NotImplementedError(
+            f"Position derivatives of '{name}' above order {_DIRECT_MAX_ORDER} "
+            "are not available in this libcint build."
+        )
+
+
+def _sum_terms(terms: Sequence[Tensor]) -> Tensor | None:
+    """Return the sum of non-empty tensors, or ``None`` if empty."""
+    if not terms:
+        return None
+    out = terms[0]
+    for term in terms[1:]:
+        out = out + term
+    return out
+
+
+class _PosContract(torch.autograd.Function):
+    """
+    Direct C shell-pair position contraction of order `k` (1..4):
+
+        out[*out_batch, a, alpha] = sum_{reduced}
+            d/dR_{a, alpha} <W, D_{u_1} ... D_{u_{k-1}} I(R)>
+
+    Never materializes or retains ``(3**k, cop, nao, nao)`` derivative arrays.
+    """
+
+    # pylint: disable=abstract-method,arguments-differ
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+
+    @staticmethod
+    def forward(
+        meta: _ContractMeta,
+        numbers: Tensor,
+        charges: Tensor,
+        positions: Tensor,
+        alphas: Tensor,
+        coeffs: Tensor,
+        weights: Tensor,
+        *us: Tensor,
+    ) -> Tensor:
+        _check_direct_order(meta.order, meta.func.name)
+        nbatch = len(meta.reduce_dims)
+        w_batch = tuple(weights.shape[:nbatch])
+        u_batches = [tuple(u.shape[:nbatch]) for u in us]
+        batch_shape = _merge_batch_shape([w_batch, *u_batches], nbatch)
+
+        keep_axes = [d for d, r in enumerate(meta.reduce_dims) if not r]
+        red_axes = [d for d, r in enumerate(meta.reduce_dims) if r]
+        out_batch = tuple(batch_shape[d] for d in keep_axes)
+        b_out = math.prod(out_batch)
+        b_red = math.prod(batch_shape[d] for d in red_axes)
+        nat = len(numbers)
+
+        if (
+            b_out == 0
+            or b_red == 0
+            or nat == 0
+            or weights._is_zerotensor()  # pylint: disable=protected-access
+            or any(
+                u._is_zerotensor()  # pylint: disable=protected-access
+                for u in us
+            )
+        ):
+            return positions.new_zeros((*out_batch, nat, 3))
+
+        inputs = Inputs(numbers, charges, positions, alphas, coeffs)
+        basis = meta.func.basis
+        name = meta.func.name
+        layout = basis.layout(numbers)
+        if layout.nsh == 0:
+            return positions.new_zeros((*out_batch, nat, 3))
+
+        block = meta.func.block(inputs)
+        cop = math.prod(name.comp_shape)
+        b_w = math.prod(w_batch)
+        # Drop zero-padding of a padded batch of different structures.
+        w_unpadded = weights[..., : layout.nao, : layout.nao]
+        w_4d = _to_numpy(w_unpadded.reshape(b_w, cop, layout.nao, layout.nao))
+        u_arrs = [
+            np.ascontiguousarray(
+                _to_numpy(u).reshape(math.prod(bu), nat, 3), dtype=np.float64
+            )
+            for u, bu in zip(us, u_batches)
+        ]
+
+        atm = layout.atm(charges)
+        bas = layout.bas
+        env = layout.env(charges, positions, alphas, coeffs)
+        ao_loc = layout.ao_loc
+        hermitian = name.is_hermitian and block.is_diagonal
+
+        bo_chunk = max(
+            1,
+            min(
+                b_out,
+                _POS_CHUNK_OUT // max(1, nat * 3),
+                _POS_CHUNK_MAP // max(1, b_red),
+            ),
+        )
+        chunks: list[np.ndarray] = []
+        for bo0 in range(0, b_out, bo_chunk):
+            bo1 = min(b_out, bo0 + bo_chunk)
+            map_w = _flat_index_map(
+                w_batch, batch_shape, keep_axes, red_axes, bo0, bo1
+            )
+            map_us = [
+                _flat_index_map(bu, batch_shape, keep_axes, red_axes, bo0, bo1)
+                for bu in u_batches
+            ]
+            chunks.append(
+                library.int2c_pos_contract(
+                    name.op,
+                    name.packed,
+                    meta.order,
+                    basis.spherical,
+                    hermitian,
+                    weights=w_4d,
+                    b_out=bo1 - bo0,
+                    b_red=b_red,
+                    map_weights=map_w,
+                    us=u_arrs,
+                    map_us=map_us,
+                    pairs=block.pairs,
+                    atm=atm,
+                    bas=bas,
+                    env=env,
+                    ao_loc=ao_loc,
+                )
+            )
+        out_np = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, 0)
+        return (
+            torch.from_numpy(out_np)
+            .to(device=positions.device, dtype=positions.dtype)
+            .reshape(*out_batch, nat, 3)
+        )
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        del output
+        meta, *tensors = inputs
+        ctx.meta = meta
+        ctx.save_for_backward(*tensors)
+        ctx.save_for_forward(*tensors)
+        ctx.set_materialize_grads(False)
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_out: Tensor | None
+    ) -> tuple[Tensor | None, ...]:
+        numbers, charges, positions, alphas, coeffs, weights, *us = (
+            ctx.saved_tensors
+        )
+        if grad_out is None:
+            return (None,) * (7 + len(us))
+
+        meta: _ContractMeta = ctx.meta
+        nbatch = len(meta.reduce_dims)
+        v = _unreduce_batch(grad_out, meta.reduce_dims)
+        needs = ctx.needs_input_grad
+
+        grad_pos: Tensor | None = None
+        if needs[3]:
+            pos_meta = _ContractMeta(
+                meta.func, meta.order + 1, (True,) * nbatch
+            )
+            grad_pos = _PosContract.apply(
+                pos_meta,
+                numbers,
+                charges,
+                positions,
+                alphas,
+                coeffs,
+                weights,
+                *us,
+                v,
+            )
+
+        grad_w: Tensor | None = None
+        if needs[6]:
+            w_reduce = tuple(s == 1 for s in weights.shape[:nbatch])
+            ao_meta = _ContractMeta(meta.func, meta.order, w_reduce)
+            grad_w = _AoContract.apply(
+                ao_meta, numbers, charges, positions, alphas, coeffs, *us, v
+            )
+            pad_i = weights.shape[-2] - grad_w.shape[-2]
+            pad_j = weights.shape[-1] - grad_w.shape[-1]
+            if pad_i > 0 or pad_j > 0:
+                grad_w = F.pad(grad_w, (0, pad_j, 0, pad_i))
+            grad_w = _unreduce_batch(grad_w, w_reduce).expand(weights.shape)
+
+        grad_us: list[Tensor | None] = []
+        for idx, (u, need) in enumerate(zip(us, needs[7:])):
+            if not need:
+                grad_us.append(None)
+                continue
+            u_reduce = tuple(s == 1 for s in u.shape[:nbatch])
+            u_meta = _ContractMeta(meta.func, meta.order, u_reduce)
+            other_us = (*us[:idx], *us[idx + 1 :], v)
+            grad_u = _PosContract.apply(
+                u_meta,
+                numbers,
+                charges,
+                positions,
+                alphas,
+                coeffs,
+                weights,
+                *other_us,
+            )
+            grad_us.append(_unreduce_batch(grad_u, u_reduce).expand(u.shape))
+
+        return (None, None, None, grad_pos, None, None, grad_w, *grad_us)
+
+    @staticmethod
+    @nested_jvp
+    def jvp(ctx: Any, *tangents: Tensor | None) -> Tensor | None:
+        if tangents[4] is not None or tangents[5] is not None:
+            raise RuntimeError(
+                "Direct position contraction does not support alphas/coeffs "
+                "tangents."
+            )
+        numbers, charges, positions, alphas, coeffs, weights, *us = (
+            ctx.saved_tensors
+        )
+        dpos, dw, dus = tangents[3], tangents[6], tangents[7:]
+        meta: _ContractMeta = ctx.meta
+        nbatch = len(meta.reduce_dims)
+
+        terms: list[Tensor] = []
+        if dpos is not None:
+            dpos_b = (
+                dpos
+                if nbatch == 0
+                else dpos.reshape((1,) * nbatch + dpos.shape)
+            )
+            pos_meta = _ContractMeta(
+                meta.func, meta.order + 1, meta.reduce_dims
+            )
+            terms.append(
+                _PosContract.apply(
+                    pos_meta,
+                    numbers,
+                    charges,
+                    positions,
+                    alphas,
+                    coeffs,
+                    weights,
+                    *us,
+                    dpos_b,
+                )
+            )
+
+        if dw is not None:
+            terms.append(
+                _PosContract.apply(
+                    meta, numbers, charges, positions, alphas, coeffs, dw, *us
+                )
+            )
+
+        for idx, du in enumerate(dus):
+            if du is None:
+                continue
+            terms.append(
+                _PosContract.apply(
+                    meta,
+                    numbers,
+                    charges,
+                    positions,
+                    alphas,
+                    coeffs,
+                    weights,
+                    *us[:idx],
+                    du,
+                    *us[idx + 1 :],
+                )
+            )
+
+        return _sum_terms(terms)
+
+    @staticmethod
+    def vmap(
+        info: Any,
+        in_dims: tuple[int | None, ...],
+        meta: _ContractMeta,
+        *tensors: Tensor,
+    ) -> tuple[Tensor, int | None]:
+        if all(dim is None for dim in in_dims[1:]):
+            out = _PosContract.apply(meta, *tensors)
+            assert isinstance(out, Tensor)
+            return out, None
+
+        # Vector-only batch (same structure): add a leading non-reduced batch
+        # dimension so all vectors share one C shell-pair pass.
+        if all(dim is None for dim in in_dims[1:6]):
+            struct = tensors[:5]
+            vecs = [
+                t.unsqueeze(0) if dim is None else t.movedim(dim, 0)
+                for t, dim in zip(tensors[5:], in_dims[6:])
+            ]
+            new_meta = _ContractMeta(
+                meta.func, meta.order, (False, *meta.reduce_dims)
+            )
+            out = _PosContract.apply(new_meta, *struct, *vecs)
+            assert isinstance(out, Tensor)
+            return out, 0
+
+        # Batched structures: evaluate one structure at a time and zero-pad.
+        outputs = [
+            _PosContract.apply(
+                meta,
+                *(
+                    t if dim is None else t.select(dim, i)
+                    for t, dim in zip(tensors, in_dims[1:])
+                ),
+            )
+            for i in range(info.batch_size)
+        ]
+        return _stack_padded(outputs), 0
+
+
+class _AoContract(torch.autograd.Function):
+    """
+    Direct C shell-pair AO contraction of order `k` (1..4):
+
+        out[*out_batch, *comp, i, j] = sum_{reduced}
+            D_{u_1} ... D_{u_k} I_{comp, i, j}(R)
+
+    Serves both as the forward-mode directional derivative (JVP) of ``int1e``
+    and as the reverse-mode gradient w.r.t. ``weights`` of ``_PosContract``.
+    """
+
+    # pylint: disable=abstract-method,arguments-differ
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+
+    @staticmethod
+    def forward(
+        meta: _ContractMeta,
+        numbers: Tensor,
+        charges: Tensor,
+        positions: Tensor,
+        alphas: Tensor,
+        coeffs: Tensor,
+        *us: Tensor,
+    ) -> Tensor:
+        _check_direct_order(meta.order, meta.func.name)
+        nbatch = len(meta.reduce_dims)
+        u_batches = [tuple(u.shape[:nbatch]) for u in us]
+        batch_shape = _merge_batch_shape(u_batches, nbatch)
+
+        keep_axes = [d for d, r in enumerate(meta.reduce_dims) if not r]
+        red_axes = [d for d, r in enumerate(meta.reduce_dims) if r]
+        out_batch = tuple(batch_shape[d] for d in keep_axes)
+        b_out = math.prod(out_batch)
+        b_red = math.prod(batch_shape[d] for d in red_axes)
+
+        basis = meta.func.basis
+        name = meta.func.name
+        layout = basis.layout(numbers)
+        nao = layout.nao
+        out_shape = (*out_batch, *name.comp_shape, nao, nao)
+
+        if (
+            b_out == 0
+            or b_red == 0
+            or layout.nsh == 0
+            or any(
+                u._is_zerotensor()  # pylint: disable=protected-access
+                for u in us
+            )
+        ):
+            return positions.new_zeros(out_shape)
+
+        inputs = Inputs(numbers, charges, positions, alphas, coeffs)
+        block = meta.func.block(inputs)
+        nat = len(numbers)
+        u_arrs = [
+            np.ascontiguousarray(
+                _to_numpy(u).reshape(math.prod(bu), nat, 3), dtype=np.float64
+            )
+            for u, bu in zip(us, u_batches)
+        ]
+
+        atm = layout.atm(charges)
+        bas = layout.bas
+        env = layout.env(charges, positions, alphas, coeffs)
+        ao_loc = layout.ao_loc
+        hermitian = name.is_hermitian and block.is_diagonal
+
+        bo_chunk = max(1, min(b_out, _POS_CHUNK_MAP // max(1, b_red)))
+        chunks: list[np.ndarray] = []
+        for bo0 in range(0, b_out, bo_chunk):
+            bo1 = min(b_out, bo0 + bo_chunk)
+            map_us = [
+                _flat_index_map(bu, batch_shape, keep_axes, red_axes, bo0, bo1)
+                for bu in u_batches
+            ]
+            chunks.append(
+                library.int2c_ao_contract(
+                    name.op,
+                    name.packed,
+                    meta.order,
+                    basis.spherical,
+                    hermitian,
+                    b_out=bo1 - bo0,
+                    b_red=b_red,
+                    us=u_arrs,
+                    map_us=map_us,
+                    pairs=block.pairs,
+                    atm=atm,
+                    bas=bas,
+                    env=env,
+                    ao_loc=ao_loc,
+                )
+            )
+        out_np = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, 0)
+        return (
+            torch.from_numpy(out_np)
+            .to(device=positions.device, dtype=positions.dtype)
+            .reshape(out_shape)
+        )
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        del output
+        meta, *tensors = inputs
+        ctx.meta = meta
+        ctx.save_for_backward(*tensors)
+        ctx.save_for_forward(*tensors)
+        ctx.set_materialize_grads(False)
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_out: Tensor | None
+    ) -> tuple[Tensor | None, ...]:
+        numbers, charges, positions, alphas, coeffs, *us = ctx.saved_tensors
+        if grad_out is None:
+            return (None,) * (6 + len(us))
+
+        meta: _ContractMeta = ctx.meta
+        nbatch = len(meta.reduce_dims)
+        w = _unreduce_batch(grad_out, meta.reduce_dims)
+        needs = ctx.needs_input_grad
+
+        grad_pos: Tensor | None = None
+        if needs[3]:
+            pos_meta = _ContractMeta(
+                meta.func, meta.order + 1, (True,) * nbatch
+            )
+            grad_pos = _PosContract.apply(
+                pos_meta, numbers, charges, positions, alphas, coeffs, w, *us
+            )
+
+        grad_us: list[Tensor | None] = []
+        for idx, (u, need) in enumerate(zip(us, needs[6:])):
+            if not need:
+                grad_us.append(None)
+                continue
+            u_reduce = tuple(s == 1 for s in u.shape[:nbatch])
+            u_meta = _ContractMeta(meta.func, meta.order, u_reduce)
+            other_us = (*us[:idx], *us[idx + 1 :])
+            grad_u = _PosContract.apply(
+                u_meta,
+                numbers,
+                charges,
+                positions,
+                alphas,
+                coeffs,
+                w,
+                *other_us,
+            )
+            grad_us.append(_unreduce_batch(grad_u, u_reduce).expand(u.shape))
+
+        return (None, None, None, grad_pos, None, None, *grad_us)
+
+    @staticmethod
+    @nested_jvp
+    def jvp(ctx: Any, *tangents: Tensor | None) -> Tensor | None:
+        if tangents[4] is not None or tangents[5] is not None:
+            raise RuntimeError(
+                "Direct position contraction does not support alphas/coeffs "
+                "tangents."
+            )
+        numbers, charges, positions, alphas, coeffs, *us = ctx.saved_tensors
+        dpos, dus = tangents[3], tangents[6:]
+        meta: _ContractMeta = ctx.meta
+        nbatch = len(meta.reduce_dims)
+
+        terms: list[Tensor] = []
+        if dpos is not None:
+            dpos_b = (
+                dpos
+                if nbatch == 0
+                else dpos.reshape((1,) * nbatch + dpos.shape)
+            )
+            pos_meta = _ContractMeta(
+                meta.func, meta.order + 1, meta.reduce_dims
+            )
+            terms.append(
+                _AoContract.apply(
+                    pos_meta,
+                    numbers,
+                    charges,
+                    positions,
+                    alphas,
+                    coeffs,
+                    *us,
+                    dpos_b,
+                )
+            )
+
+        for idx, du in enumerate(dus):
+            if du is None:
+                continue
+            terms.append(
+                _AoContract.apply(
+                    meta,
+                    numbers,
+                    charges,
+                    positions,
+                    alphas,
+                    coeffs,
+                    *us[:idx],
+                    du,
+                    *us[idx + 1 :],
+                )
+            )
+
+        return _sum_terms(terms)
+
+    @staticmethod
+    def vmap(
+        info: Any,
+        in_dims: tuple[int | None, ...],
+        meta: _ContractMeta,
+        *tensors: Tensor,
+    ) -> tuple[Tensor, int | None]:
+        if all(dim is None for dim in in_dims[1:]):
+            out = _AoContract.apply(meta, *tensors)
+            assert isinstance(out, Tensor)
+            return out, None
+
+        if all(dim is None for dim in in_dims[1:6]):
+            struct = tensors[:5]
+            vecs = [
+                t.unsqueeze(0) if dim is None else t.movedim(dim, 0)
+                for t, dim in zip(tensors[5:], in_dims[6:])
+            ]
+            new_meta = _ContractMeta(
+                meta.func, meta.order, (False, *meta.reduce_dims)
+            )
+            out = _AoContract.apply(new_meta, *struct, *vecs)
+            assert isinstance(out, Tensor)
+            return out, 0
+
+        outputs = [
+            _AoContract.apply(
+                meta,
+                *(
+                    t if dim is None else t.select(dim, i)
+                    for t, dim in zip(tensors, in_dims[1:])
+                ),
+            )
+            for i in range(info.batch_size)
+        ]
+        return _stack_padded(outputs), 0
+
+
 class _PerStructure(torch.autograd.Function):
     """
     Differentiable evaluation of `func(numbers, *tensors)` for one structure,
@@ -1308,9 +2023,21 @@ class _PerStructure(torch.autograd.Function):
         ctx.set_materialize_grads(False)
 
     @staticmethod
+    @nested_jvp
     def jvp(ctx: Any, *tangents: Tensor | None) -> tuple[Tensor | None, ...]:
         numbers, *tensors = ctx.saved_tensors
         tangents = tangents[2:]
+        if (
+            _supports_direct_pos_contract(ctx.func, tuple(tensors))
+            and tangents[1] is not None
+            and tangents[2] is None
+            and tangents[3] is None
+        ):
+            meta = _ContractMeta(ctx.func, order=1)
+            out = _AoContract.apply(meta, numbers, *tensors, tangents[1])
+            assert isinstance(out, Tensor)
+            return (out,)
+
         if isinstance(ctx.func, _StructureIntegral):
             jvp_integral = _JacobianVectorProduct(
                 ctx.func, tuple(dt is not None for dt in tangents)
@@ -1365,6 +2092,16 @@ class _PerStructure(torch.autograd.Function):
     ) -> tuple[Tensor | None, ...]:
         numbers, *tensors = ctx.saved_tensors
         needs = tuple(ctx.needs_input_grad[2:])
+
+        if (
+            _supports_direct_pos_contract(ctx.func, tuple(tensors))
+            and needs == (False, True, False, False)
+            and vectors[0] is not None
+        ):
+            meta = _ContractMeta(ctx.func, order=1)
+            grad_pos = _PosContract.apply(meta, numbers, *tensors, vectors[0])
+            assert isinstance(grad_pos, Tensor)
+            return (None, None, None, grad_pos, None, None)
 
         # only the outputs with vectors (None: unused) enter the product
         used = tuple(v is not None for v in vectors)

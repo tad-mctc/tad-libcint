@@ -58,7 +58,9 @@ __all__ = [
     "PTR_ENV_START",
     "has_symbol",
     "int2c",
+    "int2c_ao_contract",
     "int2c_lattice",
+    "int2c_pos_contract",
 ]
 
 
@@ -106,10 +108,18 @@ CGTO = LazySharedLibrary("cgto_tad", _HERE)
 """PySCF's ``libcgto`` with the drivers that fill whole integral matrices."""
 
 
-def has_symbol(symbol: str) -> bool:
-    """Check whether *libcint* exports the given symbol"""
+def _get_symbol(symbol: str) -> Any:
+    """Look up an integral or optimizer symbol in CINT or CGTO."""
     try:
-        getattr(CINT, symbol)
+        return getattr(CINT, symbol)
+    except AttributeError:
+        return getattr(CGTO, symbol)
+
+
+def has_symbol(symbol: str) -> bool:
+    """Check whether *libcint* or *libcgto* exports the given symbol"""
+    try:
+        _get_symbol(symbol)
     except AttributeError:
         return False
     return True
@@ -220,11 +230,11 @@ def int2c(
     # optimizer with precomputed, geometry-dependent data (must not outlive
     # the `env` it was created from)
     opt = ctypes.c_void_p()
-    optimizer = getattr(CINT, symbol.rsplit("_", 1)[0] + "_optimizer")
+    optimizer = _get_symbol(symbol.rsplit("_", 1)[0] + "_optimizer")
     optimizer(ctypes.byref(opt), _ptr(atm), nat, _ptr(bas), nsh, _ptr(env))
 
     block = (
-        getattr(CINT, symbol),
+        _get_symbol(symbol),
         _ptr(out),
         ncomp,
         None if comp_map is None else _ptr(comp_map),
@@ -329,7 +339,7 @@ def int2c_lattice(
     # libcint fills each component in column-major order
     out = np.zeros((nw, math.prod(out_shape), nao_ket, nao_bra))
     CGTO.GTOint2c_lattice(
-        getattr(CINT, symbol),
+        _get_symbol(symbol),
         _ptr(out),
         ncomp,
         None if comp_map is None else _ptr(comp_map),
@@ -352,3 +362,179 @@ def int2c_lattice(
         len(env),
     )
     return out.swapaxes(-1, -2).reshape(nw, *out_shape, nao_bra, nao_ket)
+
+
+_OP_IDS: dict[tuple[str, bool], int] = {
+    ("ovlp", False): 0,
+    ("j", False): 1,
+    ("jj", True): 2,
+    ("jj", False): 3,
+}
+_OP_COP = (1, 3, 6, 9)
+
+
+def _contract_op_id(op: str, packed: bool) -> int:
+    """Return the C ``op_id`` for a translation-invariant central operator."""
+    key = (op, packed if op == "jj" else False)
+    if key not in _OP_IDS:
+        raise ValueError(
+            f"Unsupported direct-contraction operator '{op}' (packed={packed})."
+        )
+    return _OP_IDS[key]
+
+
+def _pack_u_arrays(
+    us: Sequence[np.ndarray],
+    map_us: Sequence[np.ndarray | None],
+) -> tuple[
+    list[np.ndarray],
+    list[np.ndarray | None],
+    Any,
+    Any,
+]:
+    """Convert displacement vectors and index maps to C pointer arrays."""
+    nvec = len(us)
+    if nvec == 0:
+        return [], [], None, None
+
+    u_arrs = [np.ascontiguousarray(u, dtype=np.float64) for u in us]
+    m_arrs = [
+        None if m is None else np.ascontiguousarray(m, dtype=np.int32)
+        for m in map_us
+    ]
+    u_ptrs = (ctypes.c_void_p * nvec)(*(_ptr(u) for u in u_arrs))
+    m_ptrs = (ctypes.c_void_p * nvec)(
+        *(None if m is None else _ptr(m) for m in m_arrs)
+    )
+    return u_arrs, m_arrs, u_ptrs, m_ptrs
+
+
+def int2c_pos_contract(
+    op: str,
+    packed: bool,
+    order: int,
+    spherical: bool,
+    hermitian: bool,
+    *,
+    weights: np.ndarray,
+    b_out: int,
+    b_red: int,
+    map_weights: np.ndarray | None,
+    us: Sequence[np.ndarray],
+    map_us: Sequence[np.ndarray | None],
+    pairs: np.ndarray | None,
+    atm: np.ndarray,
+    bas: np.ndarray,
+    env: np.ndarray,
+    ao_loc: np.ndarray,
+) -> np.ndarray:
+    """
+    Contract packed symmetric position derivatives of order 1..4 directly
+    over shell pairs into per-atom vectors of shape ``(b_out, nat, 3)``.
+    """
+    atm, bas, env, ao_loc = _system(atm, bas, env, ao_loc)
+    nat, nsh = len(atm), len(bas)
+    out = np.zeros((b_out, nat, 3), dtype=np.float64)
+    if nsh == 0 or b_out == 0 or b_red == 0:
+        return out
+
+    op_id = _contract_op_id(op, packed)
+    if weights.dtype != np.float64:
+        weights = weights.astype(np.float64, copy=False)
+    b_w = weights.shape[0]
+    w_sb, w_sc, w_si, w_sj = (s // weights.itemsize for s in weights.strides)
+    map_w = (
+        None
+        if map_weights is None
+        else np.ascontiguousarray(map_weights, dtype=np.int32)
+    )
+    _u_arrs, _m_arrs, u_ptrs, m_ptrs = _pack_u_arrays(us, map_us)
+    pairs_c = (
+        None if pairs is None else np.ascontiguousarray(pairs, dtype=np.int32)
+    )
+
+    CGTO.GTOint2c_pos_contract(
+        ctypes.c_int(order),
+        ctypes.c_int(op_id),
+        ctypes.c_int(int(spherical)),
+        ctypes.c_int(int(hermitian)),
+        _ptr(out),
+        _ptr(weights),
+        ctypes.c_ssize_t(w_sb),
+        ctypes.c_ssize_t(w_sc),
+        ctypes.c_ssize_t(w_si),
+        ctypes.c_ssize_t(w_sj),
+        ctypes.c_int(b_out),
+        ctypes.c_int(b_red),
+        None if map_w is None else _ptr(map_w),
+        ctypes.c_int(b_w),
+        u_ptrs,
+        m_ptrs,
+        None if pairs_c is None else _ptr(pairs_c),
+        ctypes.c_int(0 if pairs_c is None else len(pairs_c)),
+        _ptr(ao_loc),
+        _ptr(atm),
+        ctypes.c_int(nat),
+        _ptr(bas),
+        ctypes.c_int(nsh),
+        _ptr(env),
+    )
+    return out
+
+
+def int2c_ao_contract(
+    op: str,
+    packed: bool,
+    order: int,
+    spherical: bool,
+    hermitian: bool,
+    *,
+    b_out: int,
+    b_red: int,
+    us: Sequence[np.ndarray],
+    map_us: Sequence[np.ndarray | None],
+    pairs: np.ndarray | None,
+    atm: np.ndarray,
+    bas: np.ndarray,
+    env: np.ndarray,
+    ao_loc: np.ndarray,
+) -> np.ndarray:
+    """
+    Contract packed symmetric position derivatives of order 1..4 directly
+    over shell pairs into AO matrices of shape ``(b_out, cop, nao, nao)``.
+    """
+    atm, bas, env, ao_loc = _system(atm, bas, env, ao_loc)
+    nat, nsh = len(atm), len(bas)
+    nao = int(ao_loc[-1])
+    op_id = _contract_op_id(op, packed)
+    cop = _OP_COP[op_id]
+
+    out = np.zeros((b_out, cop, nao, nao), dtype=np.float64)
+    if nsh == 0 or b_out == 0 or b_red == 0:
+        return out.swapaxes(-1, -2)
+
+    _u_arrs, _m_arrs, u_ptrs, m_ptrs = _pack_u_arrays(us, map_us)
+    pairs_c = (
+        None if pairs is None else np.ascontiguousarray(pairs, dtype=np.int32)
+    )
+
+    CGTO.GTOint2c_ao_contract(
+        ctypes.c_int(order),
+        ctypes.c_int(op_id),
+        ctypes.c_int(int(spherical)),
+        ctypes.c_int(int(hermitian)),
+        _ptr(out),
+        ctypes.c_int(b_out),
+        ctypes.c_int(b_red),
+        u_ptrs,
+        m_ptrs,
+        None if pairs_c is None else _ptr(pairs_c),
+        ctypes.c_int(0 if pairs_c is None else len(pairs_c)),
+        _ptr(ao_loc),
+        _ptr(atm),
+        ctypes.c_int(nat),
+        _ptr(bas),
+        ctypes.c_int(nsh),
+        _ptr(env),
+    )
+    return out.swapaxes(-1, -2)

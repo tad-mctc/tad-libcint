@@ -35,6 +35,15 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS ON)
 
 option(ENABLE_OPENMP "Parallelize over shell pairs with OpenMP" ON)
+option(
+  ENABLE_NATIVE_ARCH
+  "Compile with -march=native (non-portable across heterogeneous CPUs)"
+  OFF
+)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 # the libraries find each other next to themselves
 if(APPLE)
@@ -68,6 +77,9 @@ set(WITH_FORTRAN OFF)
 set(WITH_CINT2_INTERFACE OFF)
 set(MIN_EXPCUTOFF 20)
 set(KEEP_GOING OFF)
+if(ENABLE_NATIVE_ARCH)
+  set(BUILD_MARCH_NATIVE ON CACHE BOOL "gcc flag -march=native" FORCE)
+endif()
 add_subdirectory(libcint EXCLUDE_FROM_ALL)
 
 # a single unversioned file (`libcint_tad.so`) instead of a symlink chain,
@@ -81,12 +93,29 @@ set_property(TARGET cint PROPERTY SOVERSION)
 add_library(
   cgto SHARED
   gto/fill_int2c.c
+  gto/contract_int2c.c
   gto/fill_int2e.c # GTOmax_cache_size
   np_helper/np_helper.c # NPdcopy
   np_helper/pack_tril.c # NPdsymm_triu
 )
-target_include_directories(cgto PRIVATE ${PROJECT_SOURCE_DIR})
+target_include_directories(
+  cgto
+  PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/libcint/src
+    ${PROJECT_BINARY_DIR}/libcint/src
+)
 target_link_libraries(cgto PRIVATE cint m)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+  target_compile_options(cgto PRIVATE $<$<CONFIG:Release>:-O3>)
+endif()
+if(ENABLE_NATIVE_ARCH)
+  include(CheckCCompilerFlag)
+  check_c_compiler_flag("-march=native" CGTO_SUPPORTS_MARCH_NATIVE)
+  if(CGTO_SUPPORTS_MARCH_NATIVE)
+    target_compile_options(cgto PRIVATE -march=native)
+  endif()
+endif()
 
 if(ENABLE_OPENMP)
   # Apple's Clang lacks the OpenMP header and runtime; take Homebrew's libomp

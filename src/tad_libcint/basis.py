@@ -569,7 +569,7 @@ class Layout:
 
 
 def _to_numpy(x: Tensor) -> np.ndarray:
-    return x.detach().to(device="cpu", dtype=torch.float64).numpy()
+    return x.detach().to(device="cpu", dtype=torch.float64).numpy(force=True)
 
 
 def _member_pairs(pairs: np.ndarray, size: np.ndarray) -> np.ndarray:

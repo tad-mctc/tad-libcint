@@ -35,16 +35,13 @@ from collections.abc import Callable
 import pytest
 import torch
 from tad_mctc.io.structure import Structure
-from tad_mctc.tools.compile import is_compile_supported
-from tad_mctc.tools.testing import COMPILE_UNSUPPORTED_REASON
+from tad_mctc.tools.testing import requires_compile
 
 from tad_libcint import Basis, int1e
 
 from .data import KCART, WATER, WATER_CELL, element_shells
 
-pytestmark = pytest.mark.skipif(
-    not is_compile_supported(), reason=COMPILE_UNSUPPORTED_REASON
-)
+pytestmark = [requires_compile, pytest.mark.usefixtures("reset_dynamo")]
 
 BACKEND = "aot_eager"
 
@@ -71,7 +68,6 @@ CASES = ["molecule", "cell", "cell-k"]
 @pytest.mark.parametrize("case", CASES)
 def test_value(case: str) -> None:
     """Compiled around the integral, the value equals eager mode."""
-    torch._dynamo.reset()  # pylint: disable=protected-access
     energy, structure = _energy(case)
     compiled = torch.compile(energy, backend=BACKEND)
     assert torch.equal(
@@ -82,7 +78,6 @@ def test_value(case: str) -> None:
 @pytest.mark.parametrize("case", CASES)
 def test_backward(case: str) -> None:
     """Compiled around the integral, `.backward()` equals eager mode."""
-    torch._dynamo.reset()  # pylint: disable=protected-access
     energy, structure = _energy(case)
     expected = torch.func.grad(energy)(structure.positions)
 
@@ -100,7 +95,6 @@ def test_backward(case: str) -> None:
 @pytest.mark.parametrize("case", CASES)
 def test_fullgraph(case: str) -> None:
     """One graph (`fullgraph=True`) is not supported."""
-    torch._dynamo.reset()  # pylint: disable=protected-access
     energy, structure = _energy(case)
     torch.compile(energy, backend=BACKEND, fullgraph=True)(structure.positions)
 
@@ -113,6 +107,5 @@ def test_fullgraph(case: str) -> None:
 @pytest.mark.parametrize("case", CASES)
 def test_func_transform(case: str) -> None:
     """Compiling `torch.func.grad` of an integral is not supported."""
-    torch._dynamo.reset()  # pylint: disable=protected-access
     energy, structure = _energy(case)
     torch.compile(torch.func.grad(energy), backend=BACKEND)(structure.positions)

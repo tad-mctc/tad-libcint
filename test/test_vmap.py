@@ -277,20 +277,36 @@ def test_jacobian_evaluates_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Jacobian evaluates libcint once for all vectors, not per vector."""
-    calls = []
+    calls: list[str] = []
     int2c = library.int2c
+    int2c_pos = library.int2c_pos_contract
+    int2c_ao = library.int2c_ao_contract
 
-    def counting(symbol: str, *args: Any, **kwargs: Any) -> Any:
-        calls.append(symbol)
+    def counting_int2c(symbol: str, *args: Any, **kwargs: Any) -> Any:
+        calls.append(symbol.rsplit("_", 1)[0])
         return int2c(symbol, *args, **kwargs)
 
-    monkeypatch.setattr(library, "int2c", counting)
+    def counting_pos(
+        op: str, packed: bool, order: int, *args: Any, **kwargs: Any
+    ) -> Any:
+        calls.append(f"pos:{op}:{order}")
+        return int2c_pos(op, packed, order, *args, **kwargs)
+
+    def counting_ao(
+        op: str, packed: bool, order: int, *args: Any, **kwargs: Any
+    ) -> Any:
+        calls.append(f"ao:{op}:{order}")
+        return int2c_ao(op, packed, order, *args, **kwargs)
+
+    monkeypatch.setattr(library, "int2c", counting_int2c)
+    monkeypatch.setattr(library, "int2c_pos_contract", counting_pos)
+    monkeypatch.setattr(library, "int2c_ao_contract", counting_ao)
     jac(_at("ovlp", basis))(positions)
 
-    # the integral and its derivative w.r.t. the positions (only), without
-    # recomputing the integral for the backward pass
-    names = [symbol.rsplit("_", 1)[0] for symbol in calls]  # no sph/cart
-    assert names == ["int1e_ovlp", "int1e_ipovlp"]
+    # the integral and one direct shell-pair derivative contraction for all
+    # vectors, without recomputing the integral for the backward pass
+    expected = "pos:ovlp:1" if jac is jacrev else "ao:ovlp:1"
+    assert calls == ["int1e_ovlp", expected]
 
 
 @JACOBIANS
