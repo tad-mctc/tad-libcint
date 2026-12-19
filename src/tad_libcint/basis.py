@@ -89,6 +89,7 @@ from typing import Any
 
 import numpy as np
 import torch
+from tad_mctc.autograd import is_zerotensor
 from tad_mctc.tree import Node, child, context
 from torch import Tensor
 
@@ -569,6 +570,8 @@ class Layout:
 
 
 def _to_numpy(x: Tensor) -> np.ndarray:
+    if is_zerotensor(x):
+        return np.zeros(tuple(x.shape), dtype=np.float64)
     return x.detach().to(device="cpu", dtype=torch.float64).numpy(force=True)
 
 

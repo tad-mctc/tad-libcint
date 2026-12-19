@@ -132,12 +132,8 @@ from typing import Any, NamedTuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-from tad_mctc.autograd import (
-    is_active_transform,
-    nested_jvp,
-    unwrap_all,
-    without_transforms,
-)
+from tad_mctc.autograd import is_zerotensor, nested_jvp, tracks_derivatives
+from tad_mctc.batch import pack
 from tad_mctc.io.structure import Structure
 from tad_mctc.kpoints import KPoints, to_fractional
 from tad_mctc.neighbor import pairs_within_radii, periodic_pairs_within_radii
@@ -1334,19 +1330,6 @@ _POS_CHUNK_OUT = 2**19
 _POS_CHUNK_MAP = 2**20
 
 
-def _tracks_derivatives(tensor: Tensor) -> bool:
-    """
-    Whether `tensor` carries active reverse AD, eager ``requires_grad``,
-    or a live forward-AD tangent at any enclosing transform level.
-    """
-    if not tensor.is_floating_point():
-        return False
-    if tensor.requires_grad or is_active_transform(tensor):
-        return True
-    with without_transforms():
-        return unwrap_all(tensor).requires_grad
-
-
 def _supports_direct_pos_contract(
     func: Callable[..., tuple[Tensor, ...]],
     tensors: tuple[Tensor, ...],
@@ -1362,7 +1345,7 @@ def _supports_direct_pos_contract(
     if name.bra or name.ket or name.op not in _DIRECT_POS_OPS:
         return False
     _, _, alphas, coeffs = tensors
-    return not (_tracks_derivatives(alphas) or _tracks_derivatives(coeffs))
+    return not (tracks_derivatives(alphas) or tracks_derivatives(coeffs))
 
 
 @dataclass(frozen=True)
@@ -1485,11 +1468,8 @@ class _PosContract(torch.autograd.Function):
             b_out == 0
             or b_red == 0
             or nat == 0
-            or weights._is_zerotensor()  # pylint: disable=protected-access
-            or any(
-                u._is_zerotensor()  # pylint: disable=protected-access
-                for u in us
-            )
+            or is_zerotensor(weights)
+            or any(is_zerotensor(u) for u in us)
         ):
             return positions.new_zeros((*out_batch, nat, 3))
 
@@ -1744,7 +1724,7 @@ class _PosContract(torch.autograd.Function):
             )
             for i in range(info.batch_size)
         ]
-        return _stack_padded(outputs), 0
+        return pack(outputs), 0
 
 
 class _AoContract(torch.autograd.Function):
@@ -1792,10 +1772,7 @@ class _AoContract(torch.autograd.Function):
             b_out == 0
             or b_red == 0
             or layout.nsh == 0
-            or any(
-                u._is_zerotensor()  # pylint: disable=protected-access
-                for u in us
-            )
+            or any(is_zerotensor(u) for u in us)
         ):
             return positions.new_zeros(out_shape)
 
@@ -1991,7 +1968,7 @@ class _AoContract(torch.autograd.Function):
             )
             for i in range(info.batch_size)
         ]
-        return _stack_padded(outputs), 0
+        return pack(outputs), 0
 
 
 class _PerStructure(torch.autograd.Function):
@@ -2154,29 +2131,8 @@ class _PerStructure(torch.autograd.Function):
         outputs = [structure(i) for i in range(info.batch_size)]
         columns = [list(outs) for outs in zip(*outputs)]
         del outputs  # the columns hold the only references
-        batched = tuple(_stack_padded(column) for column in columns)
+        batched = tuple(pack(column) for column in columns)
         return batched, (0,) * len(batched)
-
-
-def _stack_padded(tensors: list[Tensor]) -> Tensor:
-    """
-    Stack tensors zero-padded at the end of every dimension to a common
-    shape. Each padded tensor replaces its original in `tensors`, which is
-    emptied, so that at most one padded copy is held besides the stack.
-    """
-    shape = [max(sizes) for sizes in zip(*(t.shape for t in tensors))]
-    for k, t in enumerate(tensors):
-        pad = [
-            p
-            for n, size in zip(reversed(shape), reversed(t.shape))
-            for p in (0, n - size)
-        ]
-        if any(pad):
-            tensors[k] = F.pad(t, pad)
-        del t
-    stacked = torch.stack(tensors)
-    tensors.clear()
-    return stacked
 
 
 class _Int2c(torch.autograd.Function):
