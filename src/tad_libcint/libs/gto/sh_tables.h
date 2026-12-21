@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+/* clang-format off */
+
 /*
  * AUTO-GENERATED exact compile-time tables for the pole-free monomial-compressed
  * solid-harmonic radial-angular kernel (C-SH-eta) for spherical molecular
@@ -11572,5 +11574,7 @@ static const SHRadialSpec SH_RAD_SPEC[5][16] = {
                 {21, 6, 49, 4, 4, 2, 2, {{3,0,0,3,0}, {3,0,1,3,8}, {3,0,2,3,16}, {3,1,0,3,24}, {4,0,0,4,32}, {3,2,0,3,41}}, {6128u, 6224u, 6321u, 6418u, 6515u, 6612u}},
         },
 };
+
+/* clang-format on */
 
 #endif /* TAD_SH_TABLES_H */

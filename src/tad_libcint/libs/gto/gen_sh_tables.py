@@ -762,6 +762,8 @@ def generate_header() -> str:
  * limitations under the License.
  */
 
+/* clang-format off */
+
 /*
  * AUTO-GENERATED exact compile-time tables for the pole-free monomial-compressed
  * solid-harmonic radial-angular kernel (C-SH-eta) for spherical molecular
@@ -1017,6 +1019,8 @@ typedef struct {
             )
         out_lines.append("        },")
     out_lines.append("};")
+    out_lines.append("")
+    out_lines.append("/* clang-format on */")
     out_lines.append("")
     out_lines.append("#endif /* TAD_SH_TABLES_H */")
     out_lines.append("")

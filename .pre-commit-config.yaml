@@ -24,6 +24,7 @@ repos:
       - id: check-toml
       - id: check-yaml
       - id: check-added-large-files
+        args: ["--maxkb=2000"]
       - id: debug-statements
         language_version: python3
 
@@ -44,22 +45,30 @@ repos:
     rev: v3.22.0
     hooks:
       - id: pyupgrade
-        args: [--py37-plus, --keep-runtime-typing]
+        args: [--py310-plus, --keep-runtime-typing]
 
   - repo: https://github.com/pycqa/isort
-    rev: 10.0.0b1
+    rev: 10.0.0b3
     hooks:
       - id: isort
         name: isort (python)
         args: ["--profile", "black", "--line-length", "80", "--filter-files"]
 
   - repo: https://github.com/psf/black-pre-commit-mirror
-    rev: 26.10.1
+    rev: 26.12.0
     hooks:
       - id: black
         args: ["--line-length", "80"]
 
+  - repo: https://github.com/pre-commit/mirrors-clang-format
+    rev: v23.1.5
+    hooks:
+      - id: clang-format
+        types_or: [c++, c]
+        files: ^src/
+        exclude: ^src/tad_libcint/libs/(libcint/.*|np_helper/.*|gto/(fill_int2[ce]\.c|sh_tables\.h))$
+
   - repo: https://github.com/woodruffw/zizmor-pre-commit
-    rev: v1.31.1
+    rev: v1.33.1
     hooks:
       - id: zizmor
