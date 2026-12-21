@@ -94,6 +94,7 @@ add_library(
   cgto SHARED
   gto/fill_int2c.c
   gto/contract_int2c.c
+  gto/sh_int2c.c
   gto/fill_int2e.c # GTOmax_cache_size
   np_helper/np_helper.c # NPdcopy
   np_helper/pack_tril.c # NPdsymm_triu

@@ -41,7 +41,16 @@ torch.Size([3, 2, 2])
 
 from ._version import __version__
 from .basis import Basis, Shell
-from .integrals import int1e, overlap
+from .integrals import int1e, moments, overlap
 from .library import CGTO, CINT
 
-__all__ = ["Basis", "Shell", "int1e", "overlap", "CINT", "CGTO", "__version__"]
+__all__ = [
+    "Basis",
+    "Shell",
+    "int1e",
+    "moments",
+    "overlap",
+    "CINT",
+    "CGTO",
+    "__version__",
+]

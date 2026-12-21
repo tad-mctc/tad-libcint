@@ -60,6 +60,9 @@ __all__ = [
     "int2c",
     "int2c_ao_contract",
     "int2c_lattice",
+    "int2c_moments",
+    "int2c_moments_ao_contract",
+    "int2c_moments_pos_contract",
     "int2c_pos_contract",
 ]
 
@@ -165,6 +168,15 @@ def _component_map(
     return comp_map, (len(comp_map),)
 
 
+_SH_PRIMAL_OPS: dict[tuple[str, tuple[int, ...] | None], tuple[int, bool]] = {
+    ("int1e_ovlp_sph", None): (0, False),
+    ("int1e_j_sph", None): (1, False),
+    ("int1e_jj_sph", (0, 3, 4, 6, 7, 8)): (2, False),
+    ("int1e_jj_sph", None): (2, True),
+}
+_UNPACK_JJ = (0, 1, 3, 1, 2, 4, 3, 4, 5)
+
+
 def int2c(
     symbol: str,
     comp_shape: tuple[int, ...],
@@ -226,6 +238,39 @@ def int2c(
     # libcint fills each component in column-major order
     shape = (math.prod(out_shape), nao_ket, nao_bra)
     out = np.empty(shape) if pairs is None else np.zeros(shape)
+
+    sh_key = (symbol, None if components is None else tuple(components))
+    sh_spec = _SH_PRIMAL_OPS.get(sh_key)
+    if sh_spec is not None:
+        sh_op, unpack_jj = sh_spec
+        sh_buf = (
+            np.zeros((6, nao_ket, nao_bra), dtype=np.float64)
+            if unpack_jj
+            else out
+        )
+        _pairs = (
+            None
+            if pairs is None
+            else np.ascontiguousarray(pairs, dtype=np.int32)
+        )
+        _shls = (ctypes.c_int * 4)(*shls_slice)
+        if CGTO.GTOint2c_sh(
+            ctypes.c_int(sh_op),
+            ctypes.c_int(int(hermitian)),
+            _ptr(sh_buf),
+            _shls,
+            None if _pairs is None else _ptr(_pairs),
+            ctypes.c_int(0 if _pairs is None else len(_pairs)),
+            _ptr(ao_loc),
+            _ptr(atm),
+            ctypes.c_int(nat),
+            _ptr(bas),
+            ctypes.c_int(nsh),
+            _ptr(env),
+        ):
+            if unpack_jj:
+                out[...] = sh_buf[_UNPACK_JJ, :, :]
+            return out.swapaxes(-1, -2).reshape(*out_shape, nao_bra, nao_ket)
 
     # optimizer with precomputed, geometry-dependent data (must not outlive
     # the `env` it was created from)
@@ -448,7 +493,7 @@ def int2c_pos_contract(
         if map_weights is None
         else np.ascontiguousarray(map_weights, dtype=np.int32)
     )
-    _u_arrs, _m_arrs, u_ptrs, m_ptrs = _pack_u_arrays(us, map_us)
+    unused_u_arrs, unused_m_arrs, u_ptrs, m_ptrs = _pack_u_arrays(us, map_us)
     pairs_c = (
         None if pairs is None else np.ascontiguousarray(pairs, dtype=np.int32)
     )
@@ -513,7 +558,7 @@ def int2c_ao_contract(
     if nsh == 0 or b_out == 0 or b_red == 0:
         return out.swapaxes(-1, -2)
 
-    _u_arrs, _m_arrs, u_ptrs, m_ptrs = _pack_u_arrays(us, map_us)
+    unused_u_arrs, unused_m_arrs, u_ptrs, m_ptrs = _pack_u_arrays(us, map_us)
     pairs_c = (
         None if pairs is None else np.ascontiguousarray(pairs, dtype=np.int32)
     )
@@ -538,3 +583,315 @@ def int2c_ao_contract(
         _ptr(env),
     )
     return out.swapaxes(-1, -2)
+
+
+def int2c_moments(
+    max_order: int,
+    *,
+    pairs: np.ndarray | None,
+    atm: np.ndarray,
+    bas: np.ndarray,
+    env: np.ndarray,
+    ao_loc: np.ndarray,
+) -> tuple[np.ndarray, ...] | None:
+    """
+    Evaluate spherical overlap and ket-centred dipole (and packed quadrupole
+    when ``max_order == 2``) in one canonical upper-triangle pass.
+
+    Returns ``None`` if the basis is outside the C-SH-eta fast path
+    (``max_l > 3`` or ``nctr > 1``).
+    """
+    _atm, _bas, _env, _ao_loc = _system(atm, bas, env, ao_loc)
+    nat, nsh = len(_atm), len(_bas)
+    nao = int(_ao_loc[-1])
+
+    out_s = np.zeros((nao, nao), dtype=np.float64)
+    out_d = np.zeros((3, nao, nao), dtype=np.float64)
+    out_q = (
+        np.zeros((6, nao, nao), dtype=np.float64) if max_order == 2 else None
+    )
+    if nsh == 0:
+        if out_q is None:
+            return (out_s, out_d)
+        return (out_s, out_d, out_q)
+
+    _pairs = (
+        None if pairs is None else np.ascontiguousarray(pairs, dtype=np.int32)
+    )
+    ok = CGTO.GTOint2c_moments(
+        ctypes.c_int(max_order),
+        _ptr(out_s),
+        _ptr(out_d),
+        None if out_q is None else _ptr(out_q),
+        None if _pairs is None else _ptr(_pairs),
+        ctypes.c_int(0 if _pairs is None else len(_pairs)),
+        _ptr(_ao_loc),
+        _ptr(_atm),
+        ctypes.c_int(nat),
+        _ptr(_bas),
+        ctypes.c_int(nsh),
+        _ptr(_env),
+    )
+    if not ok:
+        return None
+    if out_q is None:
+        return (out_s.swapaxes(-1, -2), out_d.swapaxes(-1, -2))
+    return (
+        out_s.swapaxes(-1, -2),
+        out_d.swapaxes(-1, -2),
+        out_q.swapaxes(-1, -2),
+    )
+
+
+def _prep_moments_weight(
+    weights: np.ndarray | None,
+    map_weights: np.ndarray | None,
+    has_comp: bool,
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    Any,
+    tuple[int, ...],
+    Any,
+    int,
+]:
+    """Prepare one optional weight array and its batch map for C FFI."""
+    if weights is None:
+        zeros = (0, 0, 0, 0) if has_comp else (0, 0, 0)
+        return None, None, None, zeros, None, 0
+    _w = (
+        weights
+        if weights.dtype == np.float64
+        else weights.astype(np.float64, copy=False)
+    )
+    _m = (
+        None
+        if map_weights is None
+        else np.ascontiguousarray(map_weights, dtype=np.int32)
+    )
+    strides = tuple(s // _w.itemsize for s in _w.strides)
+    return (
+        _w,
+        _m,
+        _ptr(_w),
+        strides,
+        None if _m is None else _ptr(_m),
+        int(_w.shape[0]),
+    )
+
+
+def int2c_moments_pos_contract(
+    max_order: int,
+    order: int,
+    *,
+    weights_s: np.ndarray | None,
+    map_weights_s: np.ndarray | None,
+    weights_d: np.ndarray | None,
+    map_weights_d: np.ndarray | None,
+    weights_q: np.ndarray | None,
+    map_weights_q: np.ndarray | None,
+    b_out: int,
+    b_red: int,
+    us: Sequence[np.ndarray],
+    map_us: Sequence[np.ndarray | None],
+    pairs: np.ndarray | None,
+    atm: np.ndarray,
+    bas: np.ndarray,
+    env: np.ndarray,
+    ao_loc: np.ndarray,
+) -> np.ndarray:
+    """
+    Fused canonical-triangle position contraction of orders 1..4 for spherical
+    ``(S, D)`` or ``(S, D, Q)`` into per-atom vectors ``(b_out, nat, 3)``.
+
+    Requires ``max_order in (1, 2)``, ``1 <= order <= 4``, ``max_l <= 3``, and
+    ``nctr == 1`` for every shell in ``bas``.
+
+    Raises
+    ------
+    ValueError
+        If ``max_order``, ``order``, or ``bas`` is outside the supported
+        C-SH-eta moments domain.
+    """
+    _atm, _bas, _env, _ao_loc = _system(atm, bas, env, ao_loc)
+    nat, nsh = len(_atm), len(_bas)
+    if max_order not in (1, 2) or not 1 <= order <= 4:
+        raise ValueError(
+            "int2c_moments_pos_contract requires max_order in (1, 2), "
+            "1 <= order <= 4, max_l <= 3, and nctr == 1; "
+            f"got max_order={max_order}, order={order}."
+        )
+    out = np.zeros((b_out, nat, 3), dtype=np.float64)
+    if nsh == 0 or b_out == 0 or b_red == 0:
+        if nsh > 0 and (
+            int(_bas[:, 1].max()) > 3
+            or int(_bas[:, 1].min()) < 0
+            or bool((_bas[:, 3] != 1).any())
+        ):
+            raise ValueError(
+                "int2c_moments_pos_contract requires max_order in (1, 2), "
+                "1 <= order <= 4, max_l <= 3, and nctr == 1."
+            )
+        return out
+
+    unused_ws, unused_ms, ws_p, ws_st, ms_p, b_ws = _prep_moments_weight(
+        weights_s, map_weights_s, False
+    )
+    unused_wd, unused_md, wd_p, wd_st, md_p, b_wd = _prep_moments_weight(
+        weights_d, map_weights_d, True
+    )
+    unused_wq, unused_mq, wq_p, wq_st, mq_p, b_wq = _prep_moments_weight(
+        weights_q if max_order == 2 else None,
+        map_weights_q if max_order == 2 else None,
+        True,
+    )
+    unused_u_arrs, unused_m_arrs, u_ptrs, m_ptrs = _pack_u_arrays(us, map_us)
+    _pairs = (
+        None if pairs is None else np.ascontiguousarray(pairs, dtype=np.int32)
+    )
+
+    fn = CGTO.GTOint2c_moments_pos_contract
+    fn.restype = ctypes.c_int
+    ok = fn(
+        ctypes.c_int(order),
+        ctypes.c_int(max_order),
+        _ptr(out),
+        ws_p,
+        ctypes.c_ssize_t(ws_st[0]),
+        ctypes.c_ssize_t(ws_st[1]),
+        ctypes.c_ssize_t(ws_st[2]),
+        ms_p,
+        ctypes.c_int(b_ws),
+        wd_p,
+        ctypes.c_ssize_t(wd_st[0]),
+        ctypes.c_ssize_t(wd_st[1]),
+        ctypes.c_ssize_t(wd_st[2]),
+        ctypes.c_ssize_t(wd_st[3]),
+        md_p,
+        ctypes.c_int(b_wd),
+        wq_p,
+        ctypes.c_ssize_t(wq_st[0]),
+        ctypes.c_ssize_t(wq_st[1]),
+        ctypes.c_ssize_t(wq_st[2]),
+        ctypes.c_ssize_t(wq_st[3]),
+        mq_p,
+        ctypes.c_int(b_wq),
+        ctypes.c_int(b_out),
+        ctypes.c_int(b_red),
+        u_ptrs,
+        m_ptrs,
+        None if _pairs is None else _ptr(_pairs),
+        ctypes.c_int(0 if _pairs is None else len(_pairs)),
+        _ptr(_ao_loc),
+        _ptr(_atm),
+        ctypes.c_int(nat),
+        _ptr(_bas),
+        ctypes.c_int(nsh),
+        _ptr(_env),
+    )
+    if not ok:
+        raise ValueError(
+            "int2c_moments_pos_contract requires max_order in (1, 2), "
+            "1 <= order <= 4, max_l <= 3, and nctr == 1; "
+            f"got max_order={max_order}, order={order}."
+        )
+    return out
+
+
+def int2c_moments_ao_contract(
+    max_order: int,
+    order: int,
+    *,
+    need_s: bool,
+    need_d: bool,
+    need_q: bool,
+    b_out: int,
+    b_red: int,
+    us: Sequence[np.ndarray],
+    map_us: Sequence[np.ndarray | None],
+    pairs: np.ndarray | None,
+    atm: np.ndarray,
+    bas: np.ndarray,
+    env: np.ndarray,
+    ao_loc: np.ndarray,
+) -> tuple[np.ndarray | None, ...]:
+    """
+    Fused canonical-triangle AO contraction of orders 1..4 for spherical
+    ``(S, D)`` or ``(S, D, Q)``. Unrequested outputs are ``None``.
+
+    Requires ``max_order in (1, 2)``, ``1 <= order <= 4``, ``max_l <= 3``, and
+    ``nctr == 1`` for every shell in ``bas``.
+
+    Raises
+    ------
+    ValueError
+        If ``max_order``, ``order``, or ``bas`` is outside the supported
+        C-SH-eta moments domain.
+    """
+    _atm, _bas, _env, _ao_loc = _system(atm, bas, env, ao_loc)
+    nat, nsh = len(_atm), len(_bas)
+    if max_order not in (1, 2) or not 1 <= order <= 4:
+        raise ValueError(
+            "int2c_moments_ao_contract requires max_order in (1, 2), "
+            "1 <= order <= 4, max_l <= 3, and nctr == 1; "
+            f"got max_order={max_order}, order={order}."
+        )
+    nao = int(_ao_loc[-1])
+    want_q = need_q and max_order == 2
+
+    out_s = np.zeros((b_out, nao, nao), dtype=np.float64) if need_s else None
+    out_d = np.zeros((b_out, 3, nao, nao), dtype=np.float64) if need_d else None
+    out_q = np.zeros((b_out, 6, nao, nao), dtype=np.float64) if want_q else None
+
+    if nsh > 0 and b_out > 0 and b_red > 0 and (need_s or need_d or want_q):
+        unused_u_arrs, unused_m_arrs, u_ptrs, m_ptrs = _pack_u_arrays(
+            us, map_us
+        )
+        _pairs = (
+            None
+            if pairs is None
+            else np.ascontiguousarray(pairs, dtype=np.int32)
+        )
+        fn = CGTO.GTOint2c_moments_ao_contract
+        fn.restype = ctypes.c_int
+        ok = fn(
+            ctypes.c_int(order),
+            ctypes.c_int(max_order),
+            None if out_s is None else _ptr(out_s),
+            None if out_d is None else _ptr(out_d),
+            None if out_q is None else _ptr(out_q),
+            ctypes.c_int(b_out),
+            ctypes.c_int(b_red),
+            u_ptrs,
+            m_ptrs,
+            None if _pairs is None else _ptr(_pairs),
+            ctypes.c_int(0 if _pairs is None else len(_pairs)),
+            _ptr(_ao_loc),
+            _ptr(_atm),
+            ctypes.c_int(nat),
+            _ptr(_bas),
+            ctypes.c_int(nsh),
+            _ptr(_env),
+        )
+        if not ok:
+            raise ValueError(
+                "int2c_moments_ao_contract requires max_order in (1, 2), "
+                "1 <= order <= 4, max_l <= 3, and nctr == 1; "
+                f"got max_order={max_order}, order={order}."
+            )
+    elif nsh > 0 and (
+        int(_bas[:, 1].max()) > 3
+        or int(_bas[:, 1].min()) < 0
+        or bool((_bas[:, 3] != 1).any())
+    ):
+        raise ValueError(
+            "int2c_moments_ao_contract requires max_order in (1, 2), "
+            "1 <= order <= 4, max_l <= 3, and nctr == 1."
+        )
+
+    res_s = None if out_s is None else out_s.swapaxes(-1, -2)
+    res_d = None if out_d is None else out_d.swapaxes(-1, -2)
+    if max_order == 1:
+        return (res_s, res_d)
+    res_q = None if out_q is None else out_q.swapaxes(-1, -2)
+    return (res_s, res_d, res_q)

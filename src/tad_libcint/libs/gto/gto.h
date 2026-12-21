@@ -45,3 +45,52 @@ void GTOint2c_ao_contract(
         int *atm, int natm,
         int *bas, int nbas,
         double *env);
+
+int GTOint2c_sh(
+        int op_id, int hermitian, double *mat, int *shls_slice,
+        const int *pairs, int npairs,
+        int *ao_loc,
+        int *atm, int natm,
+        int *bas, int nbas,
+        double *env);
+
+int GTOint2c_moments(
+        int max_order,
+        double *out_s, double *out_d, double *out_q,
+        const int *pairs, int npairs,
+        int *ao_loc,
+        int *atm, int natm,
+        int *bas, int nbas,
+        double *env);
+
+int GTOint2c_moments_pos_contract(
+        int order, int max_order,
+        double *out,
+        const double *WS, ptrdiff_t ws_sb, ptrdiff_t ws_si, ptrdiff_t ws_sj,
+        const int *map_WS, int B_ws,
+        const double *WD, ptrdiff_t wd_sb, ptrdiff_t wd_sc,
+        ptrdiff_t wd_si, ptrdiff_t wd_sj,
+        const int *map_WD, int B_wd,
+        const double *WQ, ptrdiff_t wq_sb, ptrdiff_t wq_sc,
+        ptrdiff_t wq_si, ptrdiff_t wq_sj,
+        const int *map_WQ, int B_wq,
+        int B_out, int B_red,
+        const double *const *us,
+        const int *const *map_us,
+        const int *pairs, int npairs,
+        int *ao_loc,
+        int *atm, int natm,
+        int *bas, int nbas,
+        double *env);
+
+int GTOint2c_moments_ao_contract(
+        int order, int max_order,
+        double *out_s, double *out_d, double *out_q,
+        int B_out, int B_red,
+        const double *const *us,
+        const int *const *map_us,
+        const int *pairs, int npairs,
+        int *ao_loc,
+        int *atm, int natm,
+        int *bas, int nbas,
+        double *env);

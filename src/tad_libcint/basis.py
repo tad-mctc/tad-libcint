@@ -89,7 +89,13 @@ from typing import Any
 
 import numpy as np
 import torch
-from tad_mctc.autograd import is_zerotensor
+from tad_mctc.autograd import (
+    is_functorch_tensor,
+    is_zerotensor,
+    tracks_derivatives,
+    without_transforms,
+)
+from tad_mctc.tools.compile import is_compiling
 from tad_mctc.tree import Node, child, context
 from torch import Tensor
 
@@ -213,15 +219,34 @@ class Basis(Node):
         if min(self.shells) < 1:
             raise ValueError("Atomic numbers must be positive.")
 
-    @cached_property
+    def _cat_shell_params(self, name: str) -> Tensor:
+        """Concatenate shell parameter `name`, caching only unwrapped tensors."""
+        cached: Tensor | None = self.__dict__.get(name)
+        if cached is not None:
+            return cached
+
+        leaves = [getattr(sh, name) for sh in self._flat_shells]
+        if any(
+            is_functorch_tensor(t) or t.requires_grad or tracks_derivatives(t)
+            for t in leaves
+        ):
+            return torch.cat(leaves)
+
+        with without_transforms():
+            result = torch.cat(leaves)
+
+        self.__dict__[name] = result
+        return result
+
+    @property
     def alphas(self) -> Tensor:
         """Exponents of all primitives, shape ``(nparam,)``"""
-        return torch.cat([sh.alphas for sh in self._flat_shells])
+        return self._cat_shell_params("alphas")
 
-    @cached_property
+    @property
     def coeffs(self) -> Tensor:
         """Coefficients of all primitives, shape ``(nparam,)``"""
-        return torch.cat([sh.coeffs for sh in self._flat_shells])
+        return self._cat_shell_params("coeffs")
 
     @property
     def _flat_shells(self) -> list[Shell]:
@@ -245,14 +270,7 @@ class Basis(Node):
             structure.append((z, tuple(shells)))
         return tuple(structure)
 
-    @cached_property
-    def uncontracted(self) -> Basis:
-        """
-        The same basis with every primitive as a shell of its own.
-
-        The primitives keep their order, so :attr:`alphas` and :attr:`coeffs`
-        apply to both bases.
-        """
+    def _build_uncontracted(self) -> Basis:
         shells = {
             z: [
                 Shell(
@@ -266,6 +284,31 @@ class Basis(Node):
             for z, z_shells in self.shells.items()
         }
         return Basis(shells=shells, spherical=self.spherical)
+
+    @property
+    def uncontracted(self) -> Basis:
+        """
+        The same basis with every primitive as a shell of its own.
+
+        The primitives keep their order, so :attr:`alphas` and :attr:`coeffs`
+        apply to both bases.
+        """
+        cached: Basis | None = self.__dict__.get("uncontracted")
+        if cached is not None:
+            return cached
+
+        leaves = [t for sh in self._flat_shells for t in (sh.alphas, sh.coeffs)]
+        if any(
+            is_functorch_tensor(t) or t.requires_grad or tracks_derivatives(t)
+            for t in leaves
+        ):
+            return self._build_uncontracted()
+
+        with without_transforms():
+            result = self._build_uncontracted()
+
+        self.__dict__["uncontracted"] = result
+        return result
 
     def normalized(self) -> Basis:
         """
@@ -419,15 +462,15 @@ class Layout:
         """Index of the first AO of each shell and ``nao``, ``(nsh + 1,)``"""
         return np.concatenate([[0], np.cumsum(self.shell_nao)]).astype(np.int32)
 
-    @cached_property
+    @property
     def ao_to_atom(self) -> Tensor:
         """Atom index of each AO, shape ``(nao,)``"""
-        return self._per_ao(self.shell_atom)
+        return self._per_ao_cached("ao_to_atom", self.shell_atom)
 
-    @cached_property
+    @property
     def ao_to_shell(self) -> Tensor:
         """Shell index of each AO, shape ``(nao,)``"""
-        return self._per_ao(np.arange(self.nsh))
+        return self._per_ao_cached("ao_to_shell", np.arange(self.nsh))
 
     @cached_property
     def shell_first_prim(self) -> np.ndarray:
@@ -439,14 +482,29 @@ class Layout:
         """Index of the first primitive of each shell and ``nprim``"""
         return np.concatenate([self.shell_first_prim, [self.nprim]])
 
-    @cached_property
+    @property
     def ao_to_param(self) -> Tensor:
         """Basis parameter of the first primitive of each AO's shell"""
-        return self._per_ao(self.prim_param[self.shell_first_prim])
+        return self._per_ao_cached(
+            "ao_to_param", self.prim_param[self.shell_first_prim]
+        )
 
-    def _per_ao(self, per_shell: np.ndarray) -> Tensor:
+    def _per_ao_cached(self, name: str, per_shell: np.ndarray) -> Tensor:
+        cached: Tensor | None = self.__dict__.get(name)
+        if cached is not None:
+            return cached
+
         per_ao = np.repeat(per_shell, self.shell_nao)
-        return torch.as_tensor(per_ao, dtype=torch.long, device=self.device)
+        if is_compiling():
+            return torch.as_tensor(per_ao, dtype=torch.long, device=self.device)
+
+        with without_transforms():
+            result = torch.as_tensor(
+                per_ao, dtype=torch.long, device=self.device
+            )
+
+        self.__dict__[name] = result
+        return result
 
     def aos(self, shells: range) -> slice:
         """AOs of consecutive shells"""
@@ -480,19 +538,32 @@ class Layout:
             int(self.prim_loc[shells.start]), int(self.prim_loc[shells.stop])
         )
 
-    @cached_property
+    @property
     def uao_to_ao(self) -> Tensor:
         """
         Contracted AO of each AO of the uncontracted structure, i.e., of the
         layout of :attr:`Basis.uncontracted` for the same atoms
         """
+        cached: Tensor | None = self.__dict__.get("uao_to_ao")
+        if cached is not None:
+            return cached
+
         uao_to_ao = [
             ao
             for ish in range(self.nsh)
             for _ in range(self.shell_nprim[ish])
             for ao in range(self.ao_loc[ish], self.ao_loc[ish + 1])
         ]
-        return torch.tensor(uao_to_ao, dtype=torch.long, device=self.device)
+        if is_compiling():
+            return torch.tensor(uao_to_ao, dtype=torch.long, device=self.device)
+
+        with without_transforms():
+            result = torch.tensor(
+                uao_to_ao, dtype=torch.long, device=self.device
+            )
+
+        self.__dict__["uao_to_ao"] = result
+        return result
 
     # libcint input arrays
 
